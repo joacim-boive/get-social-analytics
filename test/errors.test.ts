@@ -41,6 +41,44 @@ describe("platform error mapping", () => {
     ).toBe("invalid_metric");
   });
 
+  it("maps appsecret_proof failures to token_invalid and code 100/33 or code 10 to permission_denied", () => {
+    const badProof = mapMetaError(
+      {
+        error: {
+          message: "Invalid appsecret_proof provided in the API argument",
+          code: 100,
+        },
+      },
+      400,
+    );
+    expect(badProof.code).toBe("token_invalid");
+    expect(badProof.action).toContain("META_APP_SECRET");
+
+    const unshared = mapMetaError(
+      {
+        error: {
+          message:
+            "Unsupported get request. Object with ID '1789' does not exist, cannot be loaded due to missing permissions",
+          code: 100,
+          error_subcode: 33,
+        },
+      },
+      400,
+    );
+    expect(unshared.code).toBe("permission_denied");
+
+    const nonProfessional = mapMetaError(
+      {
+        error: {
+          message: "(#10) Application does not have permission for this action",
+          code: 10,
+        },
+      },
+      400,
+    );
+    expect(nonProfessional.code).toBe("permission_denied");
+  });
+
   it("maps TikTok refresh and scope failures", () => {
     const expired = mapTikTokError(
       {

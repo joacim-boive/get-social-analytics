@@ -22,6 +22,7 @@ export class PlatformApiError extends Error {
 export function mapMetaError(body: unknown, status: number): PlatformApiError {
   const error = isRecord(body) && isRecord(body.error) ? body.error : null;
   const code = error ? asNumber(error.code) : null;
+  const subcode = error ? asNumber(error.error_subcode) : null;
   const message =
     error && typeof error.message === "string"
       ? error.message
@@ -34,11 +35,24 @@ export function mapMetaError(body: unknown, status: number): PlatformApiError {
       status,
     );
   }
-  if (code === 200 || status === 403) {
+  if (code === 100 && message.toLowerCase().includes("appsecret_proof")) {
+    return new PlatformApiError(
+      "token_invalid",
+      message,
+      "Check META_APP_SECRET on the server, then open the settings page and sign in again.",
+      status,
+    );
+  }
+  if (
+    (code === 100 && subcode === 33) ||
+    code === 10 ||
+    code === 200 ||
+    status === 403
+  ) {
     return new PlatformApiError(
       "permission_denied",
       message,
-      "Sign in again with the permissions listed on the settings page.",
+      "Check that the account is still shared and professional, then sign in again.",
       status,
     );
   }
@@ -67,7 +81,7 @@ export function mapMetaError(body: unknown, status: number): PlatformApiError {
   return new PlatformApiError(
     "api_error",
     message,
-    "Check the token on the settings page, then try again.",
+    "Check the connection on the settings page, then try again.",
     status,
   );
 }

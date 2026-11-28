@@ -2,9 +2,11 @@ import { asNumber, isRecord, readString } from "../util.js";
 import type { SeriesPoint, UnavailableMetric } from "../report/types.js";
 import { mapMetaError, PlatformApiError } from "./errors.js";
 import { requestJson } from "./http.js";
+import { appSecretProof, META_GRAPH, metaAppSecret } from "./meta.js";
 
+export { META_GRAPH };
 export const INSTAGRAM_GRAPH = "https://graph.instagram.com/v26.0";
-export const FACEBOOK_GRAPH = "https://graph.facebook.com/v26.0";
+export const FACEBOOK_GRAPH = META_GRAPH;
 
 export type ParsedInsight = {
   name: string;
@@ -20,10 +22,19 @@ export async function graphGet(
   params: Record<string, string> = {},
 ): Promise<unknown> {
   const url = new URL(`${host}/${path.replace(/^\//, "")}`);
-  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-  url.searchParams.set("access_token", token);
-  const { status, body } = await requestJson(url.toString());
-  if (status >= 400 || (isRecord(body) && isRecord(body.error))) throw mapMetaError(body, status);
+  for (const [key, value] of Object.entries(params)) {
+    url.searchParams.set(key, value);
+  }
+  const secret = metaAppSecret();
+  if (secret && url.hostname === "graph.facebook.com") {
+    url.searchParams.set("appsecret_proof", appSecretProof(token, secret));
+  }
+  const { status, body } = await requestJson(url.toString(), {
+    headers: { Authorization: `Bearer ${token}` },
+  });
+  if (status >= 400 || (isRecord(body) && isRecord(body.error))) {
+    throw mapMetaError(body, status);
+  }
   return body;
 }
 
