@@ -1,6 +1,6 @@
 # AGENTS.md
 
-This repo is a local analytics server for one person's Instagram, Facebook, TikTok, and YouTube accounts. Humans configure credentials in the browser. Agents call MCP tools and receive one report shape.
+This repo is an analytics server for Instagram, Facebook, TikTok, and YouTube accounts. Humans configure credentials in the browser. Agents call MCP tools and receive one report shape.
 
 Read `README.md` for setup, tool arguments, and what each platform can honestly return. This file is for changing the code.
 
@@ -18,17 +18,19 @@ Node.js 22 or newer. `npm run stdio` must not write logs to stdout. Protocol tra
 
 ## Layout
 
-- `src/http.ts` — local HTTP entry for tests and `npm start`. Binds to `127.0.0.1`.
-- `src/server.ts` — Vercel entry. Clerk guards the settings page and `/mcp`. Platform tokens live in Turso, one row set per Clerk user.
+- `src/http.ts` — local HTTP entry for tests and `npm start`. Binds to `127.0.0.1`. Does not mount Meta compliance webhooks.
+- `src/server.ts` — Vercel entry. Mounts public Meta compliance routes before Clerk; Clerk guards the settings page and `/mcp`. Platform tokens live in Turso, one row set per Clerk user.
+- `src/compliance/routes.ts` — public Meta Deauthorize (`POST /webhooks/meta/deauthorize`), Data Deletion (`POST /webhooks/meta/data-deletion`), and status page (`GET /meta/deletion/:code`).
 - `src/auth.ts` — browser session checks and MCP OAuth token checks.
 - `src/stdio.ts` — stdio entry.
 - `src/api/` — HTTP analytics and content routes. JSON is the comparison document. `format=markdown` stays the agent markdown report.
 - `src/mcp/server.ts` — `list_platforms`, `get_analytics`, `get_content`.
-- `src/settings/` — the settings page, the copy-for-agent tab, credential merge, and localhost OAuth.
-- `src/store.ts` — SQLite credentials, masked reads, and the cross-process refresh lock.
+- `src/settings/` — the settings page, the copy-for-agent tab, credential merge, origin guards, and OAuth / picker / disconnect routes.
+- `src/store.ts` — SQLite credentials, `oauth_choices`, masked reads, and the cross-process refresh lock.
+- `src/store-turso.ts` — hosted Turso store, schema migration (`meta_user_id`, `meta_business_id`, `oauth_choices`, `meta_deletion_requests`), and `openComplianceStore`.
 - `src/report/` — shared types, period presets, report builders, JSON and markdown.
-- `src/platforms/` — one client per platform, plus Meta insight parsing and error mapping.
-- `test/` — period clamping, formatting, error mapping, refresh persistence.
+- `src/platforms/` — one client per platform, shared Meta core (`src/platforms/meta.ts`), Meta insight parsing, and error mapping.
+- `test/` — period clamping, formatting, error mapping, Meta OAuth & compliance, Turso persistence, and refresh persistence.
 
 A platform client implements `test`, `analytics`, and `content` in `src/platforms/client.ts`. Register a new one in the `clients` map and in `PLATFORM_IDS`.
 
@@ -49,13 +51,18 @@ These are product rules. A change that makes the JSON easier to produce by weake
 
 ## Credentials and security
 
-- Secrets live in Turso on the hosted app, and in `data/` for the local file store used by tests. Never log tokens, put them in errors, or return them from tools or `/api/connections`. `CLERK_SECRET_KEY` and `TURSO_AUTH_TOKEN` stay in the environment.
-- The settings API returns `last4` for secrets and the full value only for public ids (Page id, TikTok client key, YouTube client id).
-- A blank secret on save means "keep the stored value". A newly pasted access token or refresh token clears `tokenExpiresAt`. Replacing the YouTube refresh token also clears the cached access token.
+- Secrets live in Turso on the hosted app, and in `data/` for the local file store used by tests. Never log tokens, put them in errors, or return them from tools or `/api/connections`. `CLERK_SECRET_KEY`, `TURSO_AUTH_TOKEN`, and `META_APP_SECRET` stay in the environment.
+- The settings API returns `last4` for secrets and the full value only for public ids (TikTok client key, YouTube client id).
+- A blank secret on save means "keep the stored value". A newly pasted access token or refresh token clears `tokenExpiresAt` and nulls cached `account`. Replacing the YouTube refresh token also clears the cached access token.
 - YouTube can be saved with only the client id and secret. `refreshToken` stays null until sign-in or a pasted token. Do not call Google's token endpoint without one.
 - TikTok and YouTube refresh tokens are rotated under `store.withLock`. Re-read inside the lock. If another process already replaced the failed access token, keep that replacement and do not refresh again.
-- OAuth redirects are the hosted origin plus `/oauth/<provider>/callback`, or localhost for tests. Reject any other host.
-- Every platform can sign in from the settings page. Instagram and Facebook use the server's Meta app (`META_APP_ID`, `META_APP_SECRET`, `META_FACEBOOK_APP_ID`, `META_FACEBOOK_APP_SECRET`), the same app as social-inbox. The settings page does not ask for those ids. Instagram uses Instagram Login. Facebook stores the Page token from the managing account and asks which Page when there is more than one. Pasting a token remains a fallback for TikTok and YouTube. Do not send a PKCE challenge to Meta.
+- OAuth redirects are the hosted origin plus `/oauth/<provider>/callback`, or localhost for tests. Meta providers (`instagram`, `facebook`) additionally reject Vercel preview hosts (`assertMetaOrigin`). Reject any other host.
+- Instagram and Facebook use a dedicated Meta Business app on Graph API `v27.0` (`https://graph.facebook.com/v27.0`): `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID` (Instagram API with Unified Login, Business Integration System User token), and `META_FACEBOOK_CONFIG_ID` (Facebook Login for Business, User token → long-lived User token → Page token). Send `config_id`, no `scope`, and no PKCE challenge to Meta. Do not use `graph.instagram.com`, pasted Meta tokens, or Instagram token refresh.
+- All `graph.facebook.com` requests send `Authorization: Bearer <token>` and `appsecret_proof` (`HMAC-SHA256` keyed with `META_APP_SECRET`). Token exchanges use `POST` form-urlencoded; callbacks verify granted scopes via `/debug_token` and verify the selected account/Page before saving.
+- Pending multi-account / multi-Page selections live in the short-lived `oauth_choices` table (10-minute TTL, random `nonce`, remote-direct async store methods). Reads are pure (SQL-filtered by `expires_at > now`); expired rows are swept globally on writes.
+- Unreadable legacy Meta credential rows return `null` from `parseCredentialsOrNull` without throwing or deleting on read, and `PublicConnection.hasStoredRow` keeps **Disconnect** available to clear them.
+- `POST /api/connections/*` requires `Content-Type: application/json`. `DELETE /api/connections/:platform` runs a blind delete + `drain()` + `clearChoice()` (wrapped in `store.withLock("<platform>-refresh")` for TikTok/YouTube).
+- Public Meta compliance routes (`src/compliance/routes.ts`) are mounted only in `src/server.ts` ahead of Clerk: empty/missing `META_APP_SECRET` returns `503`, non-POST webhook requests return `405`, `signed_request` HMAC verification runs before any DB call, and `openComplianceStore` executes deletions atomically with replay cutoff `issued_at + 5 min`.
 
 ## Code
 
@@ -63,6 +70,6 @@ TypeScript is strict. Use `type` aliases, not interfaces. Avoid `any`. HTTP call
 
 Platform modules may type-import `src/platforms/client.ts`. They must not import it at runtime. The client module imports the platform modules.
 
-Add or extend a Vitest file when you change period clamping, formatting, error mapping, or token refresh. Mock `fetch`. Do not call live social APIs from tests.
+Add or extend a Vitest file when you change period clamping, formatting, error mapping, Meta OAuth/compliance, or token refresh. Mock `fetch`. Do not call live social APIs from tests.
 
-After a UI change, exercise the settings page in a browser: empty save, masked secret after save, a failed test, and sign-in before client credentials exist.
+After a UI change, exercise the settings page in a browser: empty save (TikTok/YouTube), masked secret after save, a failed test, sign-in before client credentials exist, Disconnect (including confirm dialog on TikTok/YouTube), and Instagram & Facebook pickers.

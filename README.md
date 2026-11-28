@@ -2,14 +2,14 @@
 
 A hosted server that gives agents current numbers from your own Instagram, Facebook, TikTok, and YouTube accounts. You sign in with Clerk, connect each account once, and an agent signs in with that same account.
 
-The site and the MCP endpoint run on Vercel. Platform tokens live in Turso. Only the Clerk user in `ALLOWED_CLERK_EMAIL` can open them.
+The site and the MCP endpoint run on Vercel. Platform tokens live in Turso, one row set per Clerk user. Set `ALLOWED_CLERK_EMAIL` to restrict the deployment to one person, or leave it unset for multi-user access (required for Meta App Review testers and external users).
 
 ## Requirements
 
 - Node.js 22 or newer
 - Accounts you administer:
-  - Instagram professional account
-  - Facebook Page you can analyze
+  - Instagram professional account (Business or Creator)
+  - Facebook Page you can analyze (`ANALYZE` task)
   - TikTok account, plus a TikTok developer app
   - YouTube channel, plus a Google Cloud OAuth client
 
@@ -22,7 +22,7 @@ npm start
 
 Open [http://127.0.0.1:8787](http://127.0.0.1:8787). Set `PORT` if you need a different port. The settings page, the JSON API, and the HTTP MCP endpoint share that port, so the redirect URIs on the TikTok and YouTube cards change with it.
 
-Each card has the fields, a short note on where the credential comes from, **Save**, and **Test connection**. Test saves the fields, calls the platform, and shows the account name or the exact error. After a secret is saved, the field is cleared and the placeholder shows the last four characters. Leave a secret blank to keep the saved value.
+Each card has a short note on where credentials come from, **Sign in**, **Disconnect** (once connected or awaiting a choice), and **Test connection**. TikTok and YouTube cards also have credential fields and **Save**; after a secret is saved, the field is cleared and the placeholder shows the last four characters (leave a secret blank to keep the saved value).
 
 **Copy for an agent** pulls the platforms and day count you choose, then shows the same JSON as `GET /api/analytics`. Copy that text and paste it into the agent.
 
@@ -122,9 +122,9 @@ Shared summary keys, filled only when the mapping is real:
 
 ### What each platform can actually return
 
-**Instagram.** Account reach, views, and engagements for about the last 90 days. Daily follower totals cover about 30 days. Media counts are lifetime totals for posts published in the range. Accounts under 100 followers often get an empty insight set. That is reported as unavailable, rather than as zero. Sign in with the professional account. The handle comes back from Instagram. [Instagram login](https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/business-login).
+**Instagram.** Account reach, views, and engagements for about the last 90 days. Daily follower totals cover about 30 days. Media counts are lifetime totals for posts published in the range. Accounts under 100 followers often get an empty insight set; that is reported as unavailable rather than zero. Uses Graph API `v27.0` with Instagram API with Unified Login (Business Integration System User token). [Instagram API with Unified Login](https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started).
 
-**Facebook.** Page views, post engagements, and follow changes, plus the current follower count. Reach is included only when Facebook returns one unique count for the whole range. Daily unique counts are not added together. Post reactions, comments, and shares are lifetime totals. Sign in with Facebook, then choose the Page when that account manages more than one. [Pages docs](https://developers.facebook.com/docs/pages-api/getting-started).
+**Facebook.** Page views, post engagements, and follow changes, plus the current follower count. Reach is included only when Facebook returns one unique count for the whole range. Daily unique counts are not added together. Post reactions, comments, and shares are lifetime totals. Uses Graph API `v27.0` with Facebook Login for Business, verifies granted scopes and `ANALYZE` task eligibility, and asks you to choose a Page when more than one qualifies. [Facebook Login for Business](https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business).
 
 **TikTok.** Current follower count, plus lifetime view, like, comment, and share counts for public videos posted in the range. TikTok's display API has no period analytics, so "last 7 days" means videos published in those 7 days. Their view totals are labeled `content_lifetime_sum`. Scopes: `user.info.basic`, `user.info.stats`, `video.list`. The access token expires in 24 hours. This server refreshes it and stores the rotated refresh token. [Login Kit](https://developers.tiktok.com/doc/login-kit-web).
 
@@ -132,9 +132,61 @@ Shared summary keys, filled only when the mapping is real:
 
 ## Connect a platform
 
-Instagram and Facebook use the same Meta app as social-inbox. Set `META_APP_ID`, `META_APP_SECRET`, `META_FACEBOOK_APP_ID`, and `META_FACEBOOK_APP_SECRET` on the server. Add this app's redirect URIs on that Meta app: `{origin}/oauth/instagram/callback` and `{origin}/oauth/facebook/callback`. The settings page does not ask for an app id. Use **Sign in**.
+### Instagram and Facebook (dedicated Meta Business app)
 
-TikTok and YouTube still need a client id and secret saved on the card, then **Sign in**. With the default port their redirect URIs are `http://127.0.0.1:8787/oauth/tiktok/callback` and `http://127.0.0.1:8787/oauth/youtube/callback`.
+Instagram and Facebook use one dedicated Meta Business app (separate from any other app) on Graph API `v27.0` (`https://graph.facebook.com/v27.0`). All Graph API requests send `Authorization: Bearer <token>` and `appsecret_proof` (`HMAC-SHA256` with `META_APP_SECRET`), token exchanges use `POST`, and callbacks inspect tokens through `/debug_token` before saving. Meta sign-in works only on the production origin (`APP_ORIGIN` / `VERCEL_PROJECT_PRODUCTION_URL`) or localhost for local tests — Vercel preview URLs are rejected.
+
+Set these environment variables:
+
+| Variable                   | Purpose                                                                                                                                                                   |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `META_APP_ID`              | Dedicated Meta Business app ID.                                                                                                                                           |
+| `META_APP_SECRET`          | Dedicated Meta Business app secret (enable **Require App Secret** in Meta App Settings → Advanced).                                                                       |
+| `META_INSTAGRAM_CONFIG_ID` | Facebook Login for Business configuration (**Instagram Login Compatible**, System-user access token, non-expiring, permissions `instagram_basic`, `instagram_manage_insights`). |
+| `META_FACEBOOK_CONFIG_ID`  | Facebook Login for Business configuration (Facebook Pages, User access token, permissions `pages_show_list`, `pages_read_engagement`, `read_insights`).                   |
+
+Configure both Valid OAuth Redirect URIs on the Meta app:
+
+- `https://<production-host>/oauth/instagram/callback` (selected on `META_INSTAGRAM_CONFIG_ID`)
+- `https://<production-host>/oauth/facebook/callback` (selected on `META_FACEBOOK_CONFIG_ID`)
+
+Configure Meta compliance callbacks on the Meta app (served publicly by `src/server.ts` ahead of Clerk):
+
+- **Deauthorize Callback URL:** `https://<production-host>/webhooks/meta/deauthorize`
+- **Data Deletion Request URL:** `https://<production-host>/webhooks/meta/data-deletion`
+- Status pages render at `https://<production-host>/meta/deletion/:code` with zero PII and `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, `Referrer-Policy: no-referrer`.
+
+**Disconnect & revoking access:** Clicking **Disconnect** removes stored tokens and any pending account/Page choice from this server. To revoke the app's permission on Meta itself, remove it in **Meta Business Settings → Integrations → Connected apps** (Instagram) or **Facebook Settings → Business Integrations** (Facebook).
+
+#### Production cutover & Live Check Gate
+
+Before switching an existing deployment to the dedicated Meta app and registering webhooks:
+
+1. Deploy this version with `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID`, and `META_FACEBOOK_CONFIG_ID`.
+2. Check and remove any legacy Meta rows minted under an older app (they lack `meta_user_id` / `meta_business_id`):
+
+   ```sql
+   SELECT count(*) FROM connections
+   WHERE platform IN ('instagram', 'facebook')
+     AND meta_user_id IS NULL
+     AND meta_business_id IS NULL;
+
+   DELETE FROM connections
+   WHERE platform IN ('instagram', 'facebook')
+     AND meta_user_id IS NULL
+     AND meta_business_id IS NULL;
+   ```
+
+3. Run the **Live Check Gate** against the new Meta Business app before going live / submitting App Review:
+   - Verify `POST /v27.0/oauth/access_token` succeeds for both Unified Login and Facebook Login for Business.
+   - Verify `Authorization: Bearer <token>` + `appsecret_proof` succeeds with **Require App Secret** enabled.
+   - Verify Instagram Unified Login returns a non-expiring Business Integration System User token, `/debug_token` returns expected `scopes` and `user_id`, and `/me/assigned_instagram_accounts` returns the shared professional account(s).
+   - Register the Deauthorize and Data Deletion callback URLs and test both from Meta App Dashboard / Facebook Business Integrations.
+4. For multi-user App Review & Live Mode: publish a Privacy Policy URL in Meta App Settings, complete Business Verification, request Advanced Access for `instagram_basic`, `instagram_manage_insights`, `pages_show_list`, `pages_read_engagement`, and `read_insights`, and unset `ALLOWED_CLERK_EMAIL` when opening sign-in beyond a single Clerk user.
+
+### TikTok and YouTube
+
+TikTok and YouTube need a client id and secret saved on the card, then **Sign in**. With the default port their redirect URIs are `http://127.0.0.1:8787/oauth/tiktok/callback` and `http://127.0.0.1:8787/oauth/youtube/callback`.
 
 Pasting a token still works for TikTok and YouTube. YouTube can be saved with only the client id and secret until sign-in returns a refresh token.
 
@@ -147,6 +199,6 @@ npm test
 npm run typecheck
 ```
 
-Tests mock `fetch`. They cover period clamping, JSON and markdown formatting, API error mapping, and TikTok and YouTube refresh persistence.
+Tests mock `fetch` and use in-memory SQLite / `@libsql/client`. They cover period clamping, JSON and markdown formatting, API error mapping, Meta OAuth / `appsecret_proof` / `signed_request` compliance, Turso schema migration and race-safe updates, and TikTok and YouTube refresh persistence.
 
 `AGENTS.md` is the working agreement for changes in this repo: where the code lives, and which report rules have to stay intact.
