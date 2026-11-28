@@ -5,12 +5,14 @@ import {
   requireBrowserUser,
   withSessionCookies,
 } from "./auth.js";
+import { createComplianceApp } from "./compliance/routes.js";
 import { handleMcp } from "./mcp/http.js";
 import { isAllowedOrigin, requestOrigin } from "./settings/origin.js";
 import { createSettingsApp } from "./settings/routes.js";
 import { openHostedStore } from "./store-turso.js";
 
 const app = new Hono();
+const compliance = createComplianceApp();
 
 app.get("/.well-known/oauth-protected-resource", (c) => resourceMetadata(c.req.raw));
 app.get("/.well-known/oauth-protected-resource/mcp", (c) => resourceMetadata(c.req.raw));
@@ -22,6 +24,9 @@ app.get("/.well-known/oauth-authorization-server", async (c) => {
     return c.json({ error: "Authorization server metadata is unavailable." }, 502);
   }
 });
+
+app.all("/webhooks/meta/*", (c) => compliance.fetch(c.req.raw));
+app.all("/meta/deletion/:code", (c) => compliance.fetch(c.req.raw));
 
 app.all("/mcp", (c) => handleMcp(c.req.raw));
 
