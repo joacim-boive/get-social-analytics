@@ -1,4 +1,4 @@
-import type { StoredConnection } from "../credentials.js";
+import type { InstagramCredentials } from "../credentials.js";
 import { metric, okReport, rankContent, withNotes } from "../report/build.js";
 import {
   clampLookback,
@@ -17,77 +17,29 @@ import type {
 import type { CredentialStore } from "../store.js";
 import { asNumber, clipText, isRecord, readString } from "../util.js";
 import type { AnalyticsQuery, PlatformClient } from "./client.js";
-import { mapMetaError, PlatformApiError } from "./errors.js";
-import { requestJson } from "./http.js";
+import { PlatformApiError } from "./errors.js";
 import {
   fetchInsightMetrics,
   graphGet,
   insightByName,
-  INSTAGRAM_GRAPH,
+  META_GRAPH,
   nextCursor,
   readDataList,
   seriesFromPoints,
   summedPoints,
   type ParsedInsight,
 } from "./insights.js";
+import {
+  debugMetaToken,
+  exchangeMetaOAuthCode,
+  metaAuthorizeUrl,
+} from "./meta.js";
 import { rememberAccount, requireConnection } from "./remember.js";
 
-export function instagramAppConfig(stored?: {
-  appId: string | null;
-  appSecret: string | null;
-} | null): { appId: string; appSecret: string } | null {
-  const envId = process.env.META_APP_ID?.trim() ?? "";
-  const envSecret = process.env.META_APP_SECRET?.trim() ?? "";
-  if (envId && envSecret) return { appId: envId, appSecret: envSecret };
-  if (stored?.appId && stored.appSecret) return { appId: stored.appId, appSecret: stored.appSecret };
-  return null;
-}
-
-export function instagramAuthorizeUrl(args: {
-  appId: string;
-  redirectUri: string;
-  state: string;
-}): string {
-  const url = new URL("https://www.instagram.com/oauth/authorize");
-  url.searchParams.set("client_id", args.appId);
-  url.searchParams.set("redirect_uri", args.redirectUri);
-  url.searchParams.set("response_type", "code");
-  url.searchParams.set("scope", "instagram_business_basic,instagram_business_manage_insights");
-  url.searchParams.set("state", args.state);
-  return url.toString();
-}
-
-export async function exchangeInstagramCode(args: {
-  appId: string;
-  appSecret: string;
-  code: string;
-  redirectUri: string;
-}): Promise<{ accessToken: string; expiresAt: string }> {
-  const { status, body } = await requestJson("https://api.instagram.com/oauth/access_token", {
-    method: "POST",
-    headers: { "Content-Type": "application/x-www-form-urlencoded" },
-    body: new URLSearchParams({
-      client_id: args.appId,
-      client_secret: args.appSecret,
-      grant_type: "authorization_code",
-      redirect_uri: args.redirectUri,
-      code: args.code.replace(/#_$/, ""),
-    }),
-  });
-  const shortLived = readInstagramOauthToken(body, status);
-  return postInstagramToken("https://graph.instagram.com/access_token", {
-    grant_type: "ig_exchange_token",
-    client_secret: args.appSecret,
-    access_token: shortLived,
-  });
-}
-
-function readInstagramOauthToken(body: unknown, status: number): string {
-  const record = isRecord(body) ? body : null;
-  const wrapped = record && Array.isArray(record.data) ? record.data[0] : record;
-  if (isRecord(wrapped) && typeof wrapped.access_token === "string") return wrapped.access_token;
-  throw mapTokenError(body, status);
-}
+const INSTAGRAM_REQUIRED_SCOPES = [
+  "instagram_basic",
+  "instagram_manage_insights",
+] as const;
 
 const ACCOUNT_METRICS = [
   "reach",
@@ -98,6 +50,160 @@ const ACCOUNT_METRICS = [
 
 const EMPTY_INSIGHTS =
   "Instagram returned no account insights for this range. Accounts with fewer than 100 followers often get an empty set instead of zeros.";
+
+const MAX_ACCOUNT_PAGES = 10;
+
+export type InstagramSignInResult =
+  | {
+      status: "connected";
+      credentials: InstagramCredentials;
+      account: AccountProfile;
+      tokenExpiresAt: string | null;
+    }
+  | {
+      status: "choose";
+      accessToken: string;
+      clientBusinessId: string;
+      systemUserId: string;
+      tokenExpiresAt: string | null;
+      options: Array<{ id: string; username: string }>;
+    };
+
+export function instagramAuthorizeUrl(args: {
+  appId: string;
+  configId: string;
+  redirectUri: string;
+  state: string;
+}): string {
+  return metaAuthorizeUrl({
+    appId: args.appId,
+    configId: args.configId,
+    redirectUri: args.redirectUri,
+    state: args.state,
+    prompt: "login",
+  });
+}
+
+export async function completeInstagramSignIn(args: {
+  appId: string;
+  appSecret: string;
+  code: string;
+  redirectUri: string;
+}): Promise<InstagramSignInResult> {
+  const exchanged = await exchangeMetaOAuthCode({
+    appId: args.appId,
+    appSecret: args.appSecret,
+    code: args.code,
+    redirectUri: args.redirectUri,
+  });
+  const debug = await debugMetaToken({
+    appId: args.appId,
+    appSecret: args.appSecret,
+    inputToken: exchanged.accessToken,
+    requiredScopes: INSTAGRAM_REQUIRED_SCOPES,
+  });
+  const tokenExpiresAt = debug.expiresAt ?? exchanged.expiresAt;
+  const me = await graphGet(META_GRAPH, "me", exchanged.accessToken, {
+    fields: "id,client_business_id",
+  });
+  const systemUserId = isRecord(me) ? readString(me, "id") : null;
+  const clientBusinessId = isRecord(me)
+    ? readString(me, "client_business_id")
+    : null;
+  if (!systemUserId || !clientBusinessId) {
+    throw new PlatformApiError(
+      "api_error",
+      "Meta did not return a business integration system user id and client business id.",
+      "Check that the Instagram configuration uses a System-user access token, then sign in again.",
+    );
+  }
+  const options = await listAssignedInstagramAccounts(exchanged.accessToken);
+  if (options.length === 0) {
+    throw new PlatformApiError(
+      "not_configured",
+      "No professional Instagram account was shared.",
+      "Sign in again and share a professional Instagram account.",
+    );
+  }
+  if (options.length > 1) {
+    return {
+      status: "choose",
+      accessToken: exchanged.accessToken,
+      clientBusinessId,
+      systemUserId,
+      tokenExpiresAt,
+      options,
+    };
+  }
+  const only = options[0]!;
+  const profile = await verifyInstagramAccount(exchanged.accessToken, only.id);
+  return {
+    status: "connected",
+    credentials: {
+      accessToken: exchanged.accessToken,
+      accountId: profile.account.id,
+      clientBusinessId,
+      systemUserId,
+    },
+    account: profile.account,
+    tokenExpiresAt,
+  };
+}
+
+export async function verifyInstagramAccount(
+  token: string,
+  accountId: string,
+): Promise<{ account: AccountProfile; followers: number | null }> {
+  const body = await graphGet(META_GRAPH, accountId, token, {
+    fields: "id,username,name,followers_count",
+  });
+  if (!isRecord(body)) {
+    throw new PlatformApiError(
+      "api_error",
+      "Instagram returned an unreadable profile.",
+      "Test the connection again.",
+    );
+  }
+  const id = readString(body, "id") ?? accountId;
+  const username = readString(body, "username");
+  return {
+    account: {
+      id,
+      name: readString(body, "name") ?? username ?? id,
+      handle: username,
+    },
+    followers: asNumber(body.followers_count),
+  };
+}
+
+async function listAssignedInstagramAccounts(
+  token: string,
+): Promise<Array<{ id: string; username: string }>> {
+  const seen = new Set<string>();
+  const accounts: Array<{ id: string; username: string }> = [];
+  let after: string | null = null;
+  for (let page = 0; page < MAX_ACCOUNT_PAGES; page += 1) {
+    const params: Record<string, string> = { fields: "id,username", limit: "25" };
+    if (after) params.after = after;
+    const body = await graphGet(
+      META_GRAPH,
+      "me/assigned_instagram_accounts",
+      token,
+      params,
+    );
+    const rows = readDataList(body);
+    if (rows.length === 0) break;
+    for (const item of rows) {
+      const id = readString(item, "id");
+      if (!id || seen.has(id)) continue;
+      seen.add(id);
+      accounts.push({ id, username: readString(item, "username") ?? id });
+    }
+    after = nextCursor(body);
+    if (!after) break;
+  }
+  return accounts;
+}
 
 export const instagramClient: PlatformClient = {
   id: "instagram",
@@ -118,11 +224,13 @@ export const instagramClient: PlatformClient = {
 };
 
 async function testInstagram(store: CredentialStore): Promise<AccountProfile> {
-  return withInstagramToken(store, async (token) => {
-    const profile = await fetchProfile(token);
-    rememberAccount(store, "instagram", profile.account);
-    return profile.account;
-  });
+  const { credentials } = requireConnection(store, "instagram");
+  const profile = await verifyInstagramAccount(
+    credentials.accessToken,
+    credentials.accountId,
+  );
+  rememberAccount(store, "instagram", profile.account);
+  return profile.account;
 }
 
 async function loadInstagram(
@@ -130,59 +238,54 @@ async function loadInstagram(
   query: AnalyticsQuery,
   mode: "analytics" | "content",
 ): Promise<PlatformReport> {
-  return withInstagramToken(store, async (token) => {
-    const today = formatIsoDate(new Date());
-    const period = clampLookback(
-      query.period,
-      daysBefore(today, 90),
-      "Instagram account insights are only stored for about 90 days. The start date was moved forward.",
-    );
-    const profile = await fetchProfile(token);
-    rememberAccount(store, "instagram", profile.account);
-    const wantSummary = mode === "analytics" && query.include !== "content";
-    const wantContent = mode === "content" || query.include !== "summary";
-    const unavailable: UnavailableMetric[] = [
-      {
-        key: "watch_time_minutes",
-        code: "unsupported",
-        reason: "Instagram account insights in Graph v26 do not include watch time. Reel watch time is requested from each reel.",
-      },
-    ];
-    const notes = [
-      "Instagram media metrics are lifetime totals for items published in the range, not activity during the range.",
-    ];
-    let summary: Metric[] | undefined;
-    let series: ReturnType<typeof seriesFromPoints> | undefined;
-    if (wantSummary) {
-      const built = await loadSummary(
+  const { credentials } = requireConnection(store, "instagram");
+  const token = credentials.accessToken;
+  const today = formatIsoDate(new Date());
+  const period = clampLookback(
+    query.period,
+    daysBefore(today, 90),
+    "Instagram account insights are only stored for about 90 days. The start date was moved forward.",
+  );
+  const profile = await verifyInstagramAccount(token, credentials.accountId);
+  rememberAccount(store, "instagram", profile.account);
+  const wantSummary = mode === "analytics" && query.include !== "content";
+  const wantContent = mode === "content" || query.include !== "summary";
+  const unavailable: UnavailableMetric[] = [
+    {
+      key: "watch_time_minutes",
+      code: "unsupported",
+      reason:
+        "Instagram account insights in Graph v27 do not include watch time. Reel watch time is requested from each reel.",
+    },
+  ];
+  const notes = [
+    "Instagram media metrics are lifetime totals for items published in the range, not activity during the range.",
+  ];
+  let summary: Metric[] | undefined;
+  let series: ReturnType<typeof seriesFromPoints> | undefined;
+  if (wantSummary) {
+    const built = await loadSummary(token, profile, period, today, unavailable);
+    summary = built.summary;
+    series = built.series;
+    notes.push(...built.notes);
+  }
+  const content = wantContent
+    ? await loadContent(
         token,
-        profile,
+        profile.account.id,
         period,
-        today,
+        query.contentLimit,
         unavailable,
-      );
-      summary = built.summary;
-      series = built.series;
-      notes.push(...built.notes);
-    }
-    const content = wantContent
-      ? await loadContent(
-          token,
-          profile.account.id,
-          period,
-          query.contentLimit,
-          unavailable,
-        )
-      : undefined;
-    return okReport({
-      platform: "instagram",
-      account: profile.account,
-      period: withNotes(period, notes),
-      summary,
-      series,
-      content,
-      unavailable,
-    });
+      )
+    : undefined;
+  return okReport({
+    platform: "instagram",
+    account: profile.account,
+    period: withNotes(period, notes),
+    summary,
+    series,
+    content,
+    unavailable,
   });
 }
 
@@ -200,7 +303,7 @@ async function loadSummary(
   const notes: string[] = [];
   const range = periodUnixRange(period);
   const accountInsights = await fetchInsightMetrics({
-    host: INSTAGRAM_GRAPH,
+    host: META_GRAPH,
     path: `${profile.account.id}/insights`,
     token,
     metrics: [...ACCOUNT_METRICS],
@@ -283,7 +386,7 @@ async function loadSummary(
   }
 
   const follows = await fetchInsightMetrics({
-    host: INSTAGRAM_GRAPH,
+    host: META_GRAPH,
     path: `${profile.account.id}/insights`,
     token,
     metrics: ["follows_and_unfollows"],
@@ -322,10 +425,12 @@ async function loadSummary(
       }),
     );
   }
-  if (mapped.reason && mapped.gained === null)
+  if (mapped.reason && mapped.gained === null) {
     unavailable.push({ key: "followers_gained", reason: mapped.reason });
-  if (mapped.reason && mapped.lost === null)
+  }
+  if (mapped.reason && mapped.lost === null) {
     unavailable.push({ key: "followers_lost", reason: mapped.reason });
+  }
 
   const followerStart = daysBefore(today, 29);
   const seriesStart =
@@ -340,7 +445,7 @@ async function loadSummary(
     end: period.end,
   });
   const followerSeries = await fetchInsightMetrics({
-    host: INSTAGRAM_GRAPH,
+    host: META_GRAPH,
     path: `${profile.account.id}/insights`,
     token,
     metrics: ["follower_count"],
@@ -354,7 +459,8 @@ async function loadSummary(
   const followerPoints = insightByName(followerSeries.parsed, "follower_count");
   const dailyValues = followerPoints?.points.map((point) => point.value) ?? [];
   const snapshot = profile.followers;
-  const looksLikeTotal = snapshot !== null && dailyValues.some((value) => value >= snapshot / 2);
+  const looksLikeTotal =
+    snapshot !== null && dailyValues.some((value) => value >= snapshot / 2);
   if (!looksLikeTotal) {
     const sample = dailyValues.slice(0, 5).join(", ");
     unavailable.push({
@@ -368,7 +474,11 @@ async function loadSummary(
   }
   return {
     summary,
-    series: looksLikeTotal ? seriesFromPoints([{ key: "followers", points: followerPoints?.points ?? [] }]) : [],
+    series: looksLikeTotal
+      ? seriesFromPoints([
+          { key: "followers", points: followerPoints?.points ?? [] },
+        ])
+      : [],
     notes,
   };
 }
@@ -387,7 +497,9 @@ async function loadContent(
   for (const item of shortlist) {
     const mediaId = readString(item, "id");
     if (!mediaId) continue;
-    const product = (readString(item, "media_product_type") ?? "").toUpperCase();
+    const product = (
+      readString(item, "media_product_type") ?? ""
+    ).toUpperCase();
     const insights = await mediaInsightSafe(token, mediaId, product);
     if (insights === null) insightMisses += 1;
     items.push(toContentItem(item, insights ?? []));
@@ -396,13 +508,15 @@ async function loadContent(
     unavailable.push({
       key: "content_insights",
       code: "api_error",
-      reason: "Some media insight calls failed. Those posts use the like and comment counts on the media object.",
+      reason:
+        "Some media insight calls failed. Those posts use the like and comment counts on the media object.",
     });
   }
   unavailable.push({
     key: "videoDurationSeconds",
     code: "unsupported",
-    reason: "Instagram media objects in Graph v26 do not return a video duration field. Reel watch time is still requested from each reel.",
+    reason:
+      "Instagram media objects in Graph v27 do not return a video duration field. Reel watch time is still requested from each reel.",
   });
   return rankContent(items).slice(0, contentLimit);
 }
@@ -421,21 +535,19 @@ async function listMedia(
       limit: "25",
     };
     if (after) params.after = after;
-    const body = await graphGet(
-      INSTAGRAM_GRAPH,
-      `${userId}/media`,
-      token,
-      params,
-    );
+    const body = await graphGet(META_GRAPH, `${userId}/media`, token, params);
+    const rows = readDataList(body);
+    if (rows.length === 0) break;
     let reachedOlder = false;
-    for (const record of readDataList(body)) {
+    for (const record of rows) {
       const timestamp = readString(record, "timestamp");
       if (timestamp && isBeforePeriod(timestamp, period.start)) {
         reachedOlder = true;
         break;
       }
-      if (!timestamp || isWithinPeriod(timestamp, period))
+      if (!timestamp || isWithinPeriod(timestamp, period)) {
         collected.push(record);
+      }
     }
     if (reachedOlder) break;
     after = nextCursor(body);
@@ -457,7 +569,7 @@ async function mediaInsightSafe(
 ): Promise<ParsedInsight[] | null> {
   try {
     const result = await fetchInsightMetrics({
-      host: INSTAGRAM_GRAPH,
+      host: META_GRAPH,
       path: `${mediaId}/insights`,
       token,
       metrics: metricsForProduct(product),
@@ -466,14 +578,25 @@ async function mediaInsightSafe(
     });
     return result.parsed;
   } catch (error) {
-    if (error instanceof PlatformApiError && error.code === "token_invalid") throw error;
+    if (error instanceof PlatformApiError && error.code === "token_invalid") {
+      throw error;
+    }
     return null;
   }
 }
 
 function metricsForProduct(product: string): string[] {
   if (product === "REELS") {
-    return ["views", "reach", "likes", "comments", "shares", "saved", "ig_reels_avg_watch_time", "ig_reels_video_view_total_time"];
+    return [
+      "views",
+      "reach",
+      "likes",
+      "comments",
+      "shares",
+      "saved",
+      "ig_reels_avg_watch_time",
+      "ig_reels_video_view_total_time",
+    ];
   }
   if (product === "STORY") return ["views", "reach", "shares"];
   return ["views", "reach", "likes", "comments", "shares", "saved"];
@@ -493,8 +616,11 @@ function toContentItem(
   const shares = insightByName(insights, "shares")?.totalValue ?? null;
   const saves = insightByName(insights, "saved")?.totalValue ?? null;
   const reach = insightByName(insights, "reach")?.totalValue ?? null;
-  const averageWatchMs = insightByName(insights, "ig_reels_avg_watch_time")?.totalValue ?? null;
-  const totalWatchMs = insightByName(insights, "ig_reels_video_view_total_time")?.totalValue ?? null;
+  const averageWatchMs =
+    insightByName(insights, "ig_reels_avg_watch_time")?.totalValue ?? null;
+  const totalWatchMs =
+    insightByName(insights, "ig_reels_video_view_total_time")?.totalValue ??
+    null;
   const metrics: Metric[] = [];
   pushContentMetric(metrics, "views", "Views", views, "views");
   pushContentMetric(metrics, "reach", "Accounts reached", reach, "reach");
@@ -509,24 +635,28 @@ function toContentItem(
   pushContentMetric(metrics, "shares", "Shares", shares, "shares");
   pushContentMetric(metrics, "saves", "Saves", saves, "saved");
   if (averageWatchMs !== null) {
-    metrics.push(metric({
-      key: "average_view_duration_seconds",
-      label: "Average view duration",
-      value: averageWatchMs / 1000,
-      unit: "seconds",
-      aggregation: "content_lifetime_sum",
-      source: "ig_reels_avg_watch_time",
-    }));
+    metrics.push(
+      metric({
+        key: "average_view_duration_seconds",
+        label: "Average view duration",
+        value: averageWatchMs / 1000,
+        unit: "seconds",
+        aggregation: "content_lifetime_sum",
+        source: "ig_reels_avg_watch_time",
+      }),
+    );
   }
   if (totalWatchMs !== null) {
-    metrics.push(metric({
-      key: "watch_time_minutes",
-      label: "Watch time",
-      value: totalWatchMs / 60000,
-      unit: "minutes",
-      aggregation: "content_lifetime_sum",
-      source: "ig_reels_video_view_total_time",
-    }));
+    metrics.push(
+      metric({
+        key: "watch_time_minutes",
+        label: "Watch time",
+        value: totalWatchMs / 60000,
+        unit: "minutes",
+        aggregation: "content_lifetime_sum",
+        source: "ig_reels_video_view_total_time",
+      }),
+    );
   }
   const engagementParts = [likes, comments, shares, saves].filter(
     (value): value is number => value !== null,
@@ -560,181 +690,6 @@ function toContentItem(
 }
 
 type MediaRecord = Record<string, unknown>;
-
-async function fetchProfile(
-  token: string,
-): Promise<{ account: AccountProfile; followers: number | null }> {
-  let body: unknown;
-  try {
-    body = await graphGet(INSTAGRAM_GRAPH, "me", token, {
-      fields: "user_id,username,name,followers_count",
-    });
-  } catch (error) {
-    if (!(error instanceof PlatformApiError) || error.code === "token_invalid")
-      throw error;
-    body = await graphGet(INSTAGRAM_GRAPH, "me", token, {
-      fields: "id,username",
-    });
-  }
-  if (!isRecord(body)) {
-    throw new PlatformApiError(
-      "api_error",
-      "Instagram returned an unreadable profile.",
-      "Test the connection again.",
-    );
-  }
-  const id = readString(body, "user_id") ?? readString(body, "id");
-  if (!id)
-    throw new PlatformApiError(
-      "api_error",
-      "Instagram did not return an account id.",
-      "Paste a token for a professional account.",
-    );
-  const username = readString(body, "username");
-  return {
-    account: {
-      id,
-      name: readString(body, "name") ?? username ?? id,
-      handle: username,
-    },
-    followers: asNumber(body.followers_count),
-  };
-}
-
-async function withInstagramToken<T>(
-  store: CredentialStore,
-  fn: (token: string) => Promise<T>,
-): Promise<T> {
-  const current = requireConnection(store, "instagram");
-  const initial = await maybeRefreshInstagram(store, current);
-  const token = initial.credentials.accessToken;
-  if (!token) {
-    throw new PlatformApiError(
-      "not_configured",
-      "Instagram is not signed in yet.",
-      "Use Sign in on the settings page.",
-    );
-  }
-  try {
-    return await fn(token);
-  } catch (error) {
-    if (!(error instanceof PlatformApiError) || error.code !== "token_invalid")
-      throw error;
-    const refreshed = await refreshInstagramCredentials(store, token);
-    const next = refreshed.credentials.accessToken;
-    if (!next) {
-      throw new PlatformApiError(
-        "not_configured",
-        "Instagram is not signed in yet.",
-        "Use Sign in on the settings page.",
-      );
-    }
-    return fn(next);
-  }
-}
-
-async function maybeRefreshInstagram(
-  store: CredentialStore,
-  connection: StoredConnection<"instagram">,
-): Promise<StoredConnection<"instagram">> {
-  if (!instagramExpiresSoon(connection.tokenExpiresAt)) return connection;
-  return refreshInstagramCredentials(store);
-}
-
-export async function refreshInstagramCredentials(
-  store: CredentialStore,
-  failedToken?: string,
-): Promise<StoredConnection<"instagram">> {
-  return store.withLock("instagram-refresh", async () => {
-    const current = requireConnection(store, "instagram");
-    if (
-      failedToken &&
-      current.credentials.accessToken !== failedToken &&
-      !instagramExpiresSoon(current.tokenExpiresAt)
-    ) {
-      return current;
-    }
-    const currentToken = current.credentials.accessToken;
-    if (!currentToken) {
-      throw new PlatformApiError(
-        "not_configured",
-        "Instagram is not signed in yet.",
-        "Use Sign in on the settings page.",
-      );
-    }
-    try {
-      const refreshed = await postInstagramToken(
-        "https://graph.instagram.com/refresh_access_token",
-        {
-          grant_type: "ig_refresh_token",
-          access_token: currentToken,
-        },
-      );
-      return store.save(
-        "instagram",
-        { ...current.credentials, accessToken: refreshed.accessToken },
-        { account: current.account, tokenExpiresAt: refreshed.expiresAt },
-      );
-    } catch (refreshError) {
-      try {
-        const secret = instagramAppConfig(current.credentials)?.appSecret;
-        if (!secret) throw refreshError;
-        const exchanged = await postInstagramToken(
-          "https://graph.instagram.com/access_token",
-          {
-            grant_type: "ig_exchange_token",
-            client_secret: secret,
-            access_token: currentToken,
-          },
-        );
-        return store.save(
-          "instagram",
-          { ...current.credentials, accessToken: exchanged.accessToken },
-          { account: current.account, tokenExpiresAt: exchanged.expiresAt },
-        );
-      } catch {
-        if (refreshError instanceof PlatformApiError) throw refreshError;
-        throw refreshError;
-      }
-    }
-  });
-}
-
-async function postInstagramToken(
-  url: string,
-  params: Record<string, string>,
-): Promise<{ accessToken: string; expiresAt: string }> {
-  const endpoint = new URL(url);
-  for (const [key, value] of Object.entries(params))
-    endpoint.searchParams.set(key, value);
-  const { status, body } = await requestJson(endpoint.toString());
-  if (!isRecord(body) || typeof body.access_token !== "string") {
-    throw mapTokenError(body, status);
-  }
-  const expiresIn = asNumber(body.expires_in) ?? 60 * 24 * 60 * 60;
-  return {
-    accessToken: body.access_token,
-    expiresAt: new Date(Date.now() + expiresIn * 1000).toISOString(),
-  };
-}
-
-function mapTokenError(body: unknown, status: number): PlatformApiError {
-  if (isRecord(body) && isRecord(body.error))
-    return mapMetaError(body, status || 400);
-  return new PlatformApiError(
-    "token_invalid",
-    "Instagram did not refresh the token.",
-    "Open the settings page and sign in again.",
-    status,
-  );
-}
-
-function instagramExpiresSoon(expiresAt: string | null): boolean {
-  if (!expiresAt) return false;
-  const time = Date.parse(expiresAt);
-  if (Number.isNaN(time)) return false;
-  return time - Date.now() <= 7 * 24 * 60 * 60 * 1000;
-}
 
 function instagramMetricKey(name: string): string {
   if (name === "total_interactions") return "engagements";
@@ -807,12 +762,16 @@ function mapFollowBreakdown(
   let lost: number | null = null;
   let ambiguous = false;
   for (const item of breakdowns) {
-    if (item.dimension === "FOLLOW" || item.dimension === "FOLLOWS")
+    if (item.dimension === "FOLLOW" || item.dimension === "FOLLOWS") {
       gained = item.value;
-    else if (item.dimension === "UNFOLLOW" || item.dimension === "UNFOLLOWS")
+    } else if (item.dimension === "UNFOLLOW" || item.dimension === "UNFOLLOWS") {
       lost = item.value;
-    else if (item.dimension === "FOLLOWER" || item.dimension === "NON_FOLLOWER")
+    } else if (
+      item.dimension === "FOLLOWER" ||
+      item.dimension === "NON_FOLLOWER"
+    ) {
       ambiguous = true;
+    }
   }
   if (gained === null && lost === null) {
     return {

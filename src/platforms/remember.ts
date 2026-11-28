@@ -1,6 +1,7 @@
 import type { CredentialStore } from "../store.js";
 import type { AccountProfile, PlatformId } from "../report/types.js";
 import { platformLabel } from "../report/types.js";
+import { PLATFORM_FIELDS } from "../settings/fields.js";
 import { PlatformApiError } from "./errors.js";
 
 export function rememberAccount<K extends PlatformId>(
@@ -12,19 +13,26 @@ export function rememberAccount<K extends PlatformId>(
   const current = store.get(platform);
   if (!current) return;
   if (tokenExpiresAt === undefined) {
-    store.save(platform, current.credentials, { account });
+    store.updateAccount(platform, account);
     return;
   }
   store.save(platform, current.credentials, { account, tokenExpiresAt });
 }
 
-export function requireConnection<K extends PlatformId>(store: CredentialStore, platform: K) {
+export function requireConnection<K extends PlatformId>(
+  store: CredentialStore,
+  platform: K,
+) {
   const connection = store.get(platform);
   if (!connection) {
+    const action =
+      PLATFORM_FIELDS[platform].length === 0
+        ? "Open the settings page and use Sign in."
+        : "Open the settings page and add credentials for this platform.";
     throw new PlatformApiError(
       "not_configured",
       `${platformLabel(platform)} is not connected.`,
-      "Open the settings page and add credentials for this platform.",
+      action,
     );
   }
   return connection;

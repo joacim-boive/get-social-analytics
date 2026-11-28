@@ -2,23 +2,16 @@ import type { AccountProfile, PlatformId } from "./report/types.js";
 import { isRecord, readString } from "./util.js";
 
 export type InstagramCredentials = {
-  appId: string | null;
-  appSecret: string | null;
-  accessToken: string | null;
-};
-
-export type FacebookPageChoice = {
-  id: string;
-  name: string;
   accessToken: string;
+  accountId: string;
+  clientBusinessId: string;
+  systemUserId: string;
 };
 
 export type FacebookCredentials = {
-  appId: string | null;
-  appSecret: string | null;
-  pageAccessToken: string | null;
-  pageId: string | null;
-  pendingPages: FacebookPageChoice[] | null;
+  pageAccessToken: string;
+  pageId: string;
+  metaUserId: string;
 };
 
 export type TikTokCredentials = {
@@ -51,53 +44,154 @@ export type StoredConnection<K extends PlatformId = PlatformId> = {
   updatedAt: string;
 };
 
+type ChoiceBase = {
+  nonce: string;
+  expiresAt: number;
+};
+
+export type InstagramChoice = ChoiceBase & {
+  platform: "instagram";
+  accessToken: string;
+  clientBusinessId: string;
+  systemUserId: string;
+  tokenExpiresAt: string | null;
+  options: Array<{ id: string; username: string }>;
+};
+
+export type FacebookChoice = ChoiceBase & {
+  platform: "facebook";
+  metaUserId: string;
+  options: Array<{ id: string; name: string; accessToken: string }>;
+};
+
+export type OAuthChoice = InstagramChoice | FacebookChoice;
+
+export type MetaKeys = {
+  metaUserId: string | null;
+  metaBusinessId: string | null;
+};
+
+export function metaKeys<K extends PlatformId>(
+  platform: K,
+  credentials: CredentialMap[K],
+): MetaKeys {
+  if (platform === "facebook") {
+    const facebook = credentials as FacebookCredentials;
+    return { metaUserId: facebook.metaUserId, metaBusinessId: null };
+  }
+  if (platform === "instagram") {
+    const instagram = credentials as InstagramCredentials;
+    return { metaUserId: null, metaBusinessId: instagram.clientBusinessId };
+  }
+  return { metaUserId: null, metaBusinessId: null };
+}
+
 export function parseCredentials<K extends PlatformId>(
   platform: K,
   value: unknown,
 ): CredentialMap[K] {
-  if (platform === "instagram")
+  if (platform === "instagram") {
     return parseInstagram(value) as CredentialMap[K];
-  if (platform === "facebook") return parseFacebook(value) as CredentialMap[K];
+  }
+  if (platform === "facebook") {
+    return parseFacebook(value) as CredentialMap[K];
+  }
   if (platform === "tiktok") return parseTikTok(value) as CredentialMap[K];
   return parseYouTube(value) as CredentialMap[K];
 }
 
+export function parseCredentialsOrNull<K extends PlatformId>(
+  platform: K,
+  value: unknown,
+): CredentialMap[K] | null {
+  try {
+    return parseCredentials(platform, value);
+  } catch (error) {
+    if (platform === "instagram" || platform === "facebook") return null;
+    throw error;
+  }
+}
+
+export function parseOAuthChoice(value: unknown): OAuthChoice | null {
+  if (!isRecord(value)) return null;
+  const platform = readString(value, "platform");
+  const nonce = readString(value, "nonce");
+  const expiresAt =
+    typeof value.expiresAt === "number" && Number.isFinite(value.expiresAt)
+      ? value.expiresAt
+      : null;
+  if (!nonce || expiresAt === null) return null;
+
+  if (platform === "instagram") {
+    const accessToken = readString(value, "accessToken");
+    const clientBusinessId = readString(value, "clientBusinessId");
+    const systemUserId = readString(value, "systemUserId");
+    const tokenExpiresAt = readString(value, "tokenExpiresAt");
+    if (!accessToken || !clientBusinessId || !systemUserId) return null;
+    if (!Array.isArray(value.options)) return null;
+    const options = value.options.flatMap((entry) => {
+      if (!isRecord(entry)) return [];
+      const id = readString(entry, "id");
+      const username = readString(entry, "username");
+      return id && username ? [{ id, username }] : [];
+    });
+    if (options.length === 0) return null;
+    return {
+      platform: "instagram",
+      nonce,
+      expiresAt,
+      accessToken,
+      clientBusinessId,
+      systemUserId,
+      tokenExpiresAt,
+      options,
+    };
+  }
+
+  if (platform === "facebook") {
+    const metaUserId = readString(value, "metaUserId");
+    if (!metaUserId || !Array.isArray(value.options)) return null;
+    const options = value.options.flatMap((entry) => {
+      if (!isRecord(entry)) return [];
+      const id = readString(entry, "id");
+      const name = readString(entry, "name");
+      const accessToken = readString(entry, "accessToken");
+      return id && name && accessToken ? [{ id, name, accessToken }] : [];
+    });
+    if (options.length === 0) return null;
+    return {
+      platform: "facebook",
+      nonce,
+      expiresAt,
+      metaUserId,
+      options,
+    };
+  }
+
+  return null;
+}
+
 function parseInstagram(value: unknown): InstagramCredentials {
   const record = expectRecord(value, "Instagram");
-  const appId = readString(record, "appId");
-  const appSecret = readString(record, "appSecret");
   const accessToken = readString(record, "accessToken");
-  if (!accessToken && !(appId && appSecret)) {
+  const accountId = readString(record, "accountId");
+  const clientBusinessId = readString(record, "clientBusinessId");
+  const systemUserId = readString(record, "systemUserId");
+  if (!accessToken || !accountId || !clientBusinessId || !systemUserId) {
     throw new Error("Instagram credentials are incomplete.");
   }
-  return { appId, appSecret, accessToken };
+  return { accessToken, accountId, clientBusinessId, systemUserId };
 }
 
 function parseFacebook(value: unknown): FacebookCredentials {
   const record = expectRecord(value, "Facebook");
-  const appId = readString(record, "appId");
-  const appSecret = readString(record, "appSecret");
   const pageAccessToken = readString(record, "pageAccessToken");
   const pageId = readString(record, "pageId");
-  const pendingPages = parsePendingPages(record.pendingPages);
-  if (!pageAccessToken && !pendingPages && (!appId || !appSecret)) {
+  const metaUserId = readString(record, "metaUserId");
+  if (!pageAccessToken || !pageId || !metaUserId) {
     throw new Error("Facebook credentials are incomplete.");
   }
-  return { appId, appSecret, pageAccessToken, pageId, pendingPages };
-}
-
-function parsePendingPages(value: unknown): FacebookPageChoice[] | null {
-  if (!Array.isArray(value)) return null;
-  const pages = value.flatMap((entry) => {
-    if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.access_token !== "string" && typeof entry.accessToken !== "string") {
-      return [];
-    }
-    const accessToken = typeof entry.accessToken === "string" ? entry.accessToken : entry.access_token;
-    if (typeof accessToken !== "string") return [];
-    const name = typeof entry.name === "string" ? entry.name : entry.id;
-    return [{ id: entry.id, name, accessToken }];
-  });
-  return pages.length > 0 ? pages : null;
+  return { pageAccessToken, pageId, metaUserId };
 }
 
 function parseTikTok(value: unknown): TikTokCredentials {
@@ -122,8 +216,9 @@ function parseYouTube(value: unknown): YouTubeCredentials {
   const record = expectRecord(value, "YouTube");
   const clientId = readString(record, "clientId");
   const clientSecret = readString(record, "clientSecret");
-  if (!clientId || !clientSecret)
+  if (!clientId || !clientSecret) {
     throw new Error("YouTube credentials are incomplete.");
+  }
   return {
     clientId,
     clientSecret,

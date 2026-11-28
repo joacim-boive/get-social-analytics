@@ -5,8 +5,6 @@ import { requestJson } from "./http.js";
 import { appSecretProof, META_GRAPH, metaAppSecret } from "./meta.js";
 
 export { META_GRAPH };
-export const INSTAGRAM_GRAPH = "https://graph.instagram.com/v26.0";
-export const FACEBOOK_GRAPH = META_GRAPH;
 
 export type ParsedInsight = {
   name: string;

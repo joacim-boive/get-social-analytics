@@ -1,3 +1,4 @@
+import type { FacebookCredentials } from "../credentials.js";
 import { metric, okReport, rankContent, withNotes } from "../report/build.js";
 import {
   clampLookback,
@@ -16,121 +17,219 @@ import type {
 import type { CredentialStore } from "../store.js";
 import { asNumber, clipText, isRecord, readString } from "../util.js";
 import type { AnalyticsQuery, PlatformClient } from "./client.js";
-import { mapMetaError, PlatformApiError } from "./errors.js";
+import { PlatformApiError } from "./errors.js";
 import {
-  FACEBOOK_GRAPH,
   fetchInsightMetrics,
   graphGet,
   insightByName,
+  META_GRAPH,
   nextCursor,
   readDataList,
   seriesFromPoints,
   summedPoints,
 } from "./insights.js";
-import { requestJson } from "./http.js";
+import {
+  debugMetaToken,
+  exchangeLongLivedUserToken,
+  exchangeMetaOAuthCode,
+  metaAuthorizeUrl,
+  type MetaGranularScope,
+} from "./meta.js";
 import { rememberAccount, requireConnection } from "./remember.js";
 
-const FACEBOOK_SCOPES = "pages_show_list,pages_read_engagement,read_insights";
+const FACEBOOK_REQUIRED_SCOPES = [
+  "pages_show_list",
+  "pages_read_engagement",
+  "read_insights",
+] as const;
 
-export type FacebookPageGrant = { id: string; name: string; accessToken: string };
+const MAX_ACCOUNT_PAGES = 10;
 
-export type FacebookSignIn =
-  | { status: "connected"; pageAccessToken: string; pageId: string; pageName: string }
-  | { status: "choose"; pages: FacebookPageGrant[] };
+export type FacebookPageGrant = {
+  id: string;
+  name: string;
+  accessToken: string;
+};
 
-export function facebookAppConfig(stored?: {
-  appId: string | null;
-  appSecret: string | null;
-} | null): { appId: string; appSecret: string } | null {
-  const envId = process.env.META_FACEBOOK_APP_ID?.trim() ?? "";
-  const envSecret = process.env.META_FACEBOOK_APP_SECRET?.trim() ?? "";
-  if (envId && envSecret) return { appId: envId, appSecret: envSecret };
-  if (stored?.appId && stored.appSecret) return { appId: stored.appId, appSecret: stored.appSecret };
-  return null;
-}
+type RawFacebookPage = FacebookPageGrant & {
+  tasks: string[] | null;
+};
+
+export type FacebookSignInResult =
+  | {
+      status: "connected";
+      credentials: FacebookCredentials;
+      account: AccountProfile;
+      tokenExpiresAt: string | null;
+    }
+  | {
+      status: "choose";
+      metaUserId: string;
+      options: FacebookPageGrant[];
+      skippedCount: number;
+    };
 
 export function facebookAuthorizeUrl(args: {
   appId: string;
+  configId: string;
   redirectUri: string;
   state: string;
 }): string {
-  const version = FACEBOOK_GRAPH.split("/").at(-1) ?? "v26.0";
-  const url = new URL(`https://www.facebook.com/${version}/dialog/oauth`);
-  url.searchParams.set("client_id", args.appId);
-  url.searchParams.set("redirect_uri", args.redirectUri);
-  url.searchParams.set("response_type", "code");
-  url.searchParams.set("scope", FACEBOOK_SCOPES);
-  url.searchParams.set("state", args.state);
-  return url.toString();
+  return metaAuthorizeUrl({
+    appId: args.appId,
+    configId: args.configId,
+    redirectUri: args.redirectUri,
+    state: args.state,
+  });
 }
 
-export async function exchangeFacebookCode(args: {
+export async function completeFacebookSignIn(args: {
   appId: string;
   appSecret: string;
   code: string;
   redirectUri: string;
-  pageId: string | null;
-}): Promise<FacebookSignIn> {
-  const shortLived = await facebookUserToken({
-    client_id: args.appId,
-    client_secret: args.appSecret,
-    redirect_uri: args.redirectUri,
+}): Promise<FacebookSignInResult> {
+  const shortLived = await exchangeMetaOAuthCode({
+    appId: args.appId,
+    appSecret: args.appSecret,
     code: args.code,
+    redirectUri: args.redirectUri,
   });
-  const longLived = await facebookUserToken({
-    grant_type: "fb_exchange_token",
-    client_id: args.appId,
-    client_secret: args.appSecret,
-    fb_exchange_token: shortLived,
+  const longLived = await exchangeLongLivedUserToken({
+    appId: args.appId,
+    appSecret: args.appSecret,
+    shortLivedToken: shortLived.accessToken,
   });
-  const pages = await listManagedPages(longLived);
-  if (!args.pageId && pages.length > 1) return { status: "choose", pages };
-  const page = pickPage(pages, args.pageId);
-  return { status: "connected", pageAccessToken: page.accessToken, pageId: page.id, pageName: page.name };
-}
-
-async function facebookUserToken(params: Record<string, string>): Promise<string> {
-  const url = new URL(`${FACEBOOK_GRAPH}/oauth/access_token`);
-  for (const [key, value] of Object.entries(params)) url.searchParams.set(key, value);
-  const { status, body } = await requestJson(url.toString());
-  if (isRecord(body) && typeof body.access_token === "string") return body.access_token;
-  throw mapMetaError(body, status || 400);
-}
-
-async function listManagedPages(token: string): Promise<FacebookPageGrant[]> {
-  const body = await graphGet(FACEBOOK_GRAPH, "/me/accounts", token, { fields: "id,name,access_token" });
-  if (!isRecord(body) || !Array.isArray(body.data)) return [];
-  return body.data.flatMap((entry) => {
-    if (!isRecord(entry) || typeof entry.id !== "string" || typeof entry.access_token !== "string") return [];
-    const name = typeof entry.name === "string" ? entry.name : entry.id;
-    return [{ id: entry.id, name, accessToken: entry.access_token }];
+  const debug = await debugMetaToken({
+    appId: args.appId,
+    appSecret: args.appSecret,
+    inputToken: longLived.accessToken,
+    requiredScopes: FACEBOOK_REQUIRED_SCOPES,
   });
-}
-
-function pickPage(pages: FacebookPageGrant[], pageId: string | null): FacebookPageGrant {
-  if (pageId) {
-    const match = pages.find((page) => page.id === pageId);
-    if (match) return match;
+  if (!debug.userId) {
     throw new PlatformApiError(
-      "not_configured",
-      "That Page id is not available to this login.",
-      "Sign in again and choose a Page this account manages.",
+      "api_error",
+      "Meta did not return a user id for this Facebook sign-in.",
+      "Open the settings page and sign in again.",
     );
   }
-  const only = pages[0];
-  if (pages.length === 1 && only) return only;
-  if (pages.length === 0) {
+  const rawPages = await listManagedPages(longLived.accessToken);
+  if (rawPages.length === 0) {
     throw new PlatformApiError(
       "not_configured",
       "This login does not manage a Facebook Page.",
       "Sign in with the account that manages the Page.",
     );
   }
-  throw new PlatformApiError(
-    "not_configured",
-    "This login manages more than one Page.",
-    "Choose the Page on the settings page.",
-  );
+  const eligible = filterEligiblePages(rawPages, debug.granularScopes);
+  const skippedCount = rawPages.length - eligible.length;
+  if (eligible.length === 0) {
+    throw new PlatformApiError(
+      "permission_denied",
+      `${skippedCount} Page${skippedCount === 1 ? "" : "s"} ${skippedCount === 1 ? "was" : "were"} skipped because insights access was not granted.`,
+      "Sign in again and grant insights access to the Page you want to measure.",
+    );
+  }
+  if (eligible.length > 1) {
+    return {
+      status: "choose",
+      metaUserId: debug.userId,
+      options: eligible.map(({ id, name, accessToken }) => ({
+        id,
+        name,
+        accessToken,
+      })),
+      skippedCount,
+    };
+  }
+  const only = eligible[0]!;
+  const verified = await verifyFacebookPage({
+    appId: args.appId,
+    appSecret: args.appSecret,
+    pageAccessToken: only.accessToken,
+    pageId: only.id,
+    metaUserId: debug.userId,
+  });
+  return {
+    status: "connected",
+    ...verified,
+  };
+}
+
+export async function verifyFacebookPage(args: {
+  appId: string;
+  appSecret: string;
+  pageAccessToken: string;
+  pageId: string;
+  metaUserId: string;
+}): Promise<{
+  credentials: FacebookCredentials;
+  account: AccountProfile;
+  tokenExpiresAt: string | null;
+}> {
+  const debug = await debugMetaToken({
+    appId: args.appId,
+    appSecret: args.appSecret,
+    inputToken: args.pageAccessToken,
+  });
+  const page = await fetchPage(args.pageAccessToken, args.pageId);
+  return {
+    credentials: {
+      pageAccessToken: args.pageAccessToken,
+      pageId: page.pageId,
+      metaUserId: args.metaUserId,
+    },
+    account: page.account,
+    tokenExpiresAt: debug.expiresAt,
+  };
+}
+
+export function filterEligiblePages(
+  pages: RawFacebookPage[],
+  granularScopes: MetaGranularScope[],
+): RawFacebookPage[] {
+  return pages.filter((page) => {
+    for (const scope of FACEBOOK_REQUIRED_SCOPES) {
+      const match = granularScopes.find((entry) => entry.scope === scope);
+      if (match?.targetIds && !match.targetIds.includes(page.id)) {
+        return false;
+      }
+    }
+    if (page.tasks !== null && !page.tasks.includes("ANALYZE")) {
+      return false;
+    }
+    return true;
+  });
+}
+
+async function listManagedPages(token: string): Promise<RawFacebookPage[]> {
+  const seen = new Set<string>();
+  const pages: RawFacebookPage[] = [];
+  let after: string | null = null;
+  for (let page = 0; page < MAX_ACCOUNT_PAGES; page += 1) {
+    const params: Record<string, string> = {
+      fields: "id,name,access_token,tasks",
+      limit: "25",
+    };
+    if (after) params.after = after;
+    const body = await graphGet(META_GRAPH, "/me/accounts", token, params);
+    const rows = readDataList(body);
+    if (rows.length === 0) break;
+    for (const entry of rows) {
+      const id = readString(entry, "id");
+      const accessToken = readString(entry, "access_token");
+      if (!id || !accessToken || seen.has(id)) continue;
+      seen.add(id);
+      const name = readString(entry, "name") ?? id;
+      const tasks = Array.isArray(entry.tasks)
+        ? entry.tasks.filter((task): task is string => typeof task === "string")
+        : null;
+      pages.push({ id, name, accessToken, tasks });
+    }
+    after = nextCursor(body);
+    if (!after) break;
+  }
+  return pages;
 }
 
 const DAILY_METRICS = [
@@ -159,14 +258,9 @@ export const facebookClient: PlatformClient = {
 };
 
 async function testFacebook(store: CredentialStore): Promise<AccountProfile> {
-  const connection = requireConnection(store, "facebook");
-  const token = requirePageToken(connection.credentials.pageAccessToken);
-  const page = await fetchPage(token, connection.credentials.pageId);
-  store.save(
-    "facebook",
-    { ...connection.credentials, pageId: page.pageId },
-    { account: page.account },
-  );
+  const { credentials } = requireConnection(store, "facebook");
+  const page = await fetchPage(credentials.pageAccessToken, credentials.pageId);
+  rememberAccount(store, "facebook", page.account);
   return page.account;
 }
 
@@ -175,20 +269,16 @@ async function loadFacebook(
   query: AnalyticsQuery,
   mode: "analytics" | "content",
 ): Promise<PlatformReport> {
-  const connection = requireConnection(store, "facebook");
-  const token = requirePageToken(connection.credentials.pageAccessToken);
+  const { credentials } = requireConnection(store, "facebook");
+  const token = credentials.pageAccessToken;
   const today = formatIsoDate(new Date());
   const period = clampLookback(
     query.period,
     daysBefore(today, 730),
     "Facebook Page insights were limited to about two years. The start date was moved forward.",
   );
-  const page = await fetchPage(token, connection.credentials.pageId);
-  store.save(
-    "facebook",
-    { ...connection.credentials, pageAccessToken: token, pageId: page.pageId },
-    { account: page.account },
-  );
+  const page = await fetchPage(token, credentials.pageId);
+  rememberAccount(store, "facebook", page.account);
   const wantSummary = mode === "analytics" && query.include !== "content";
   const wantContent = mode === "content" || query.include !== "summary";
   const unavailable: UnavailableMetric[] = [
@@ -262,7 +352,7 @@ async function loadSummary(
   }> = [];
   for (const [source, key] of DAILY_METRICS) {
     const result = await fetchInsightMetrics({
-      host: FACEBOOK_GRAPH,
+      host: META_GRAPH,
       path: `${page.pageId}/insights`,
       token,
       metrics: [source],
@@ -305,7 +395,7 @@ async function loadSummary(
   }
 
   const reach = await fetchInsightMetrics({
-    host: FACEBOOK_GRAPH,
+    host: META_GRAPH,
     path: `${page.pageId}/insights`,
     token,
     metrics: ["page_total_media_view_unique"],
@@ -440,8 +530,9 @@ async function listPosts(
   try {
     return await pagePosts(token, pageId, "published_posts", fields, period);
   } catch (error) {
-    if (error instanceof PlatformApiError && error.code === "token_invalid")
+    if (error instanceof PlatformApiError && error.code === "token_invalid") {
       throw error;
+    }
     return pagePosts(token, pageId, "posts", fields, period);
   }
 }
@@ -458,14 +549,11 @@ async function pagePosts(
   for (let page = 0; page < 6; page += 1) {
     const params: Record<string, string> = { fields, limit: "25" };
     if (after) params.after = after;
-    const body = await graphGet(
-      FACEBOOK_GRAPH,
-      `${pageId}/${edge}`,
-      token,
-      params,
-    );
+    const body = await graphGet(META_GRAPH, `${pageId}/${edge}`, token, params);
+    const rows = readDataList(body);
+    if (rows.length === 0) break;
     let reachedOlder = false;
-    for (const record of readDataList(body)) {
+    for (const record of rows) {
       const created = readString(record, "created_time");
       if (created && formatIsoDate(new Date(created)) < period.start) {
         reachedOlder = true;
@@ -551,15 +639,16 @@ async function postInsights(
       ]
     : ["post_media_view", "post_total_media_view_unique"];
   const result = await fetchInsightMetrics({
-    host: FACEBOOK_GRAPH,
+    host: META_GRAPH,
     path: `${postId}/insights`,
     token,
     metrics: names,
     params: { period: "lifetime" },
     keyForMetric: (name) => name,
   }).catch((error: unknown) => {
-    if (error instanceof PlatformApiError && error.code === "token_invalid")
+    if (error instanceof PlatformApiError && error.code === "token_invalid") {
       throw error;
+    }
     const code = error instanceof PlatformApiError ? error.code : "api_error";
     const message =
       error instanceof Error ? error.message : "The insight call failed.";
@@ -593,13 +682,14 @@ async function videoLength(
   videoId: string,
 ): Promise<number | null> {
   try {
-    const body = await graphGet(FACEBOOK_GRAPH, videoId, token, {
+    const body = await graphGet(META_GRAPH, videoId, token, {
       fields: "length",
     });
     return isRecord(body) ? asNumber(body.length) : null;
   } catch (error) {
-    if (error instanceof PlatformApiError && error.code === "token_invalid")
+    if (error instanceof PlatformApiError && error.code === "token_invalid") {
       throw error;
+    }
     return null;
   }
 }
@@ -611,8 +701,9 @@ function videoIdFrom(
     !record ||
     !isRecord(record.attachments) ||
     !Array.isArray(record.attachments.data)
-  )
+  ) {
     return null;
+  }
   for (const item of record.attachments.data) {
     if (!isRecord(item) || !isRecord(item.target)) continue;
     const id = readString(item.target, "id");
@@ -649,42 +740,25 @@ function pushLifetime(
   );
 }
 
-function requirePageToken(token: string | null): string {
-  if (!token) {
-    throw new PlatformApiError(
-      "not_configured",
-      "Facebook is not signed in yet.",
-      "Use Sign in on the settings page.",
-    );
-  }
-  return token;
-}
-
 async function fetchPage(
   token: string,
-  pageId: string | null,
+  pageId: string,
 ): Promise<{
   account: AccountProfile;
   followers: number | null;
   pageId: string;
 }> {
-  const body = await graphGet(FACEBOOK_GRAPH, pageId ?? "me", token, {
+  const body = await graphGet(META_GRAPH, pageId, token, {
     fields: "id,name,username,followers_count",
   });
   if (!isRecord(body)) {
     throw new PlatformApiError(
       "api_error",
       "Facebook returned an unreadable Page.",
-      "Paste a Page access token and try again.",
+      "Open the settings page and sign in again.",
     );
   }
-  const id = readString(body, "id");
-  if (!id)
-    throw new PlatformApiError(
-      "api_error",
-      "Facebook did not return a Page id.",
-      "Paste the Page id on the settings page.",
-    );
+  const id = readString(body, "id") ?? pageId;
   const username = readString(body, "username");
   return {
     pageId: id,

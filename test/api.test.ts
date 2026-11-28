@@ -167,7 +167,7 @@ describe("analytics HTTP API", () => {
 });
 
 describe("settings page", () => {
-  it("lets the copy form request the same 730-day window as the API", async () => {
+  it("renders settings controls without Meta app fields or Test connection on disconnected Meta cards", async () => {
     const { app, store } = tempApp();
     const response = await app.request("http://127.0.0.1/");
     const html = await response.text();
@@ -176,8 +176,11 @@ describe("settings page", () => {
     expect(html).toContain("/oauth/tiktok/callback");
     expect(html).toContain("/oauth/youtube/callback");
     expect(html).not.toContain("/oauth/instagram/callback");
+    expect(html).not.toContain("/oauth/facebook/callback");
     expect(html).toContain("session.getToken()");
     expect(html.match(/data-action="signin"/g)).toHaveLength(4);
+    expect(html.match(/data-action="test"/g)).toHaveLength(2);
+    expect(html.match(/data-action="disconnect"/g)).toBeNull();
     expect(html).not.toContain('id="instagram-appId"');
     expect(html).not.toContain('id="facebook-appId"');
     expect(html).toContain('form.querySelector("input[name]")');

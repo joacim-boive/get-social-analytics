@@ -14,67 +14,18 @@ export function saveConnection(
   platform: PlatformId,
   body: unknown,
 ): void {
-  if (!isRecord(body)) throw new SettingsError("The form was empty.");
   if (platform === "instagram") {
-    saveInstagram(store, body);
-    return;
+    throw new SettingsError("Use Sign in to connect Instagram.");
   }
   if (platform === "facebook") {
-    saveFacebook(store, body);
-    return;
+    throw new SettingsError("Use Sign in to connect Facebook.");
   }
+  if (!isRecord(body)) throw new SettingsError("The form was empty.");
   if (platform === "tiktok") {
     saveTikTok(store, body);
     return;
   }
   saveYouTube(store, body);
-}
-
-function saveInstagram(
-  store: CredentialStore,
-  body: Record<string, unknown>,
-): void {
-  const existing = store.get("instagram");
-  const appId = optionalPublic(body, "appId", existing?.credentials.appId ?? null);
-  const accessToken = optionalSecret(body, "accessToken", existing?.credentials.accessToken ?? null);
-  const appSecret = optionalSecret(body, "appSecret", existing?.credentials.appSecret ?? null);
-  if (!accessToken.value) {
-    if (existing) return;
-    throw new SettingsError("Sign in with Instagram first.");
-  }
-  store.save(
-    "instagram",
-    { appId, appSecret: appSecret.value, accessToken: accessToken.value },
-    accessToken.replaced ? { tokenExpiresAt: null } : {},
-  );
-}
-
-function saveFacebook(
-  store: CredentialStore,
-  body: Record<string, unknown>,
-): void {
-  const existing = store.get("facebook");
-  const pageAccessToken = optionalSecret(
-    body,
-    "pageAccessToken",
-    existing?.credentials.pageAccessToken ?? null,
-  );
-  const pageId = "pageId" in body ? blankToNull(body.pageId) : (existing?.credentials.pageId ?? null);
-  if (!pageAccessToken.value) {
-    if (existing) return;
-    throw new SettingsError("Sign in with Facebook first.");
-  }
-  store.save(
-    "facebook",
-    {
-      appId: existing?.credentials.appId ?? null,
-      appSecret: existing?.credentials.appSecret ?? null,
-      pageAccessToken: pageAccessToken.value,
-      pageId,
-      pendingPages: null,
-    },
-    pageAccessToken.replaced ? { tokenExpiresAt: null } : {},
-  );
 }
 
 function saveTikTok(
@@ -112,9 +63,9 @@ function saveTikTok(
       clientSecret: clientSecret.value,
       accessToken: accessToken.value,
       refreshToken: refreshToken.value,
-      openId: existing?.credentials.openId ?? null,
+      openId: replaced ? null : (existing?.credentials.openId ?? null),
     },
-    replaced ? { tokenExpiresAt: null } : {},
+    replaced ? { account: null, tokenExpiresAt: null } : {},
   );
 }
 
@@ -150,7 +101,7 @@ function saveYouTube(
         ? null
         : (existing?.credentials.accessToken ?? null),
     },
-    refreshToken.replaced ? { tokenExpiresAt: null } : {},
+    refreshToken.replaced ? { account: null, tokenExpiresAt: null } : {},
   );
 }
 
@@ -174,19 +125,10 @@ function optionalSecret(
   existing: string | null,
 ): { value: string | null; replaced: boolean } {
   const incoming = readString(body, key);
-  if (!incoming || incoming.startsWith("••••"))
+  if (!incoming || incoming.startsWith("••••")) {
     return { value: existing, replaced: false };
+  }
   return { value: incoming, replaced: true };
-}
-
-function optionalPublic(
-  body: Record<string, unknown>,
-  key: string,
-  existing: string | null,
-): string | null {
-  const incoming = readString(body, key);
-  if (!incoming) return existing;
-  return incoming;
 }
 
 function publicField(
@@ -201,10 +143,4 @@ function publicField(
     return { value: existing, replaced: false };
   }
   return { value: incoming, replaced: incoming !== existing };
-}
-
-function blankToNull(value: unknown): string | null {
-  if (typeof value !== "string") return null;
-  const trimmed = value.trim();
-  return trimmed.length > 0 ? trimmed : null;
 }

@@ -2,7 +2,7 @@ import { mkdtempSync, rmSync } from "node:fs";
 import { tmpdir } from "node:os";
 import path from "node:path";
 import { afterEach, describe, expect, it } from "vitest";
-import { saveConnection } from "../src/settings/save.js";
+import { saveConnection, SettingsError } from "../src/settings/save.js";
 import { openStore, type CredentialStore } from "../src/store.js";
 
 const directories: string[] = [];
@@ -13,64 +13,19 @@ afterEach(() => {
   }
 });
 
-describe("blank secret saves", () => {
-  it("keeps stored Instagram secrets and clears expiry when a new token is pasted", () => {
+describe("connection saves", () => {
+  it("rejects pasted token saves for Instagram and Facebook", () => {
     const store = tempStore();
-    saveConnection(store, "instagram", {
-      accessToken: "igaatoken1234",
-      appSecret: "appsecret1234",
-    });
-    store.save(
-      "instagram",
-      { appId: null, accessToken: "igaatoken1234", appSecret: "appsecret1234" },
-      { tokenExpiresAt: "2026-12-01T00:00:00.000Z" },
-    );
-    saveConnection(store, "instagram", { accessToken: "", appSecret: "" });
-    expect(store.get("instagram")?.credentials).toMatchObject({
-      accessToken: "igaatoken1234",
-      appSecret: "appsecret1234",
-    });
-    expect(store.get("instagram")?.tokenExpiresAt).toBe(
-      "2026-12-01T00:00:00.000Z",
-    );
-
-    saveConnection(store, "instagram", {
-      accessToken: "igaatoken5678",
-      appSecret: "",
-    });
-    expect(store.get("instagram")?.credentials.accessToken).toBe(
-      "igaatoken5678",
-    );
-    expect(store.get("instagram")?.credentials.appSecret).toBe("appsecret1234");
-    expect(store.get("instagram")?.tokenExpiresAt).toBeNull();
+    expect(() =>
+      saveConnection(store, "instagram", { accessToken: "igaatoken1234" }),
+    ).toThrow(SettingsError);
+    expect(() =>
+      saveConnection(store, "facebook", { pageAccessToken: "page-token-1234" }),
+    ).toThrow(SettingsError);
     store.close();
   });
 
-  it("keeps a stored Facebook page token when the field is left blank", () => {
-    const store = tempStore();
-    store.save(
-      "facebook",
-      {
-        appId: null,
-        appSecret: null,
-        pageAccessToken: "page-token-1234",
-        pageId: "998877",
-        pendingPages: null,
-      },
-      { tokenExpiresAt: "2026-12-01T00:00:00.000Z" },
-    );
-    saveConnection(store, "facebook", { pageAccessToken: "" });
-    expect(store.get("facebook")?.credentials).toMatchObject({
-      pageAccessToken: "page-token-1234",
-      pageId: "998877",
-    });
-    expect(store.get("facebook")?.tokenExpiresAt).toBe(
-      "2026-12-01T00:00:00.000Z",
-    );
-    store.close();
-  });
-
-  it("keeps stored TikTok secrets and the open id when the token fields are blank", () => {
+  it("keeps stored TikTok secrets and clears account and expiry when a token is replaced", () => {
     const store = tempStore();
     store.save(
       "tiktok",
@@ -81,7 +36,10 @@ describe("blank secret saves", () => {
         refreshToken: "refresh-token-1234",
         openId: "open-id",
       },
-      { tokenExpiresAt: "2026-12-01T00:00:00.000Z" },
+      {
+        account: { id: "open-id", name: "Creator", handle: "creator" },
+        tokenExpiresAt: "2026-12-01T00:00:00.000Z",
+      },
     );
     saveConnection(store, "tiktok", {
       clientKey: "",
@@ -96,9 +54,46 @@ describe("blank secret saves", () => {
       refreshToken: "refresh-token-1234",
       openId: "open-id",
     });
+    expect(store.get("tiktok")?.account?.id).toBe("open-id");
     expect(store.get("tiktok")?.tokenExpiresAt).toBe(
       "2026-12-01T00:00:00.000Z",
     );
+
+    saveConnection(store, "tiktok", {
+      clientKey: "",
+      clientSecret: "",
+      accessToken: "new-access-token",
+      refreshToken: "",
+    });
+    expect(store.get("tiktok")?.account).toBeNull();
+    expect(store.get("tiktok")?.tokenExpiresAt).toBeNull();
+    expect(store.get("tiktok")?.credentials.openId).toBeNull();
+    store.close();
+  });
+
+  it("clears YouTube account, access token, and expiry when refresh token is replaced", () => {
+    const store = tempStore();
+    store.save(
+      "youtube",
+      {
+        clientId: "yt-id",
+        clientSecret: "yt-secret",
+        refreshToken: "refresh-old",
+        accessToken: "access-old",
+      },
+      {
+        account: { id: "ch-1", name: "Channel", handle: "@ch1" },
+        tokenExpiresAt: "2026-12-01T00:00:00.000Z",
+      },
+    );
+    saveConnection(store, "youtube", {
+      clientId: "",
+      clientSecret: "",
+      refreshToken: "refresh-new",
+    });
+    expect(store.get("youtube")?.account).toBeNull();
+    expect(store.get("youtube")?.tokenExpiresAt).toBeNull();
+    expect(store.get("youtube")?.credentials.accessToken).toBeNull();
     store.close();
   });
 });

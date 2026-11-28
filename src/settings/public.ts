@@ -1,4 +1,4 @@
-import type { CredentialMap } from "../credentials.js";
+import type { CredentialMap, OAuthChoice } from "../credentials.js";
 import type { AccountProfile, PlatformId } from "../report/types.js";
 import { PLATFORM_IDS } from "../report/types.js";
 import type { CredentialStore } from "../store.js";
@@ -11,26 +11,47 @@ export type PublicField = {
   publicValue: string | null;
 };
 
+export type PublicChoice = {
+  id: string;
+  name: string;
+  current: boolean;
+};
+
 export type PublicConnection = {
   platform: PlatformId;
   configured: boolean;
+  hasStoredRow: boolean;
   account: AccountProfile | null;
   tokenExpiresAt: string | null;
   fields: Record<string, PublicField>;
-  choices: { id: string; name: string }[];
+  choices: PublicChoice[];
+  choiceNonce: string | null;
 };
 
-export function listPublic(store: CredentialStore): PublicConnection[] {
-  return PLATFORM_IDS.map((platform) => toPublic(store, platform));
+export function listPublic(
+  store: CredentialStore,
+  choices: OAuthChoice[] = [],
+): PublicConnection[] {
+  return PLATFORM_IDS.map((platform) => toPublic(store, platform, choices));
 }
 
-export function toPublic(store: CredentialStore, platform: PlatformId): PublicConnection {
+export function toPublic(
+  store: CredentialStore,
+  platform: PlatformId,
+  choices: OAuthChoice[] = [],
+): PublicConnection {
   const connection = store.get(platform);
   const fields: Record<string, PublicField> = {};
   for (const field of PLATFORM_FIELDS[platform]) {
-    const value = connection ? credentialField(connection.credentials, field.name) : null;
+    const value = connection
+      ? credentialField(connection.credentials, field.name)
+      : null;
     if (!field.secret) {
-      fields[field.name] = { set: value !== null, last4: null, publicValue: value };
+      fields[field.name] = {
+        set: value !== null,
+        last4: null,
+        publicValue: value,
+      };
       continue;
     }
     fields[field.name] = {
@@ -39,22 +60,43 @@ export function toPublic(store: CredentialStore, platform: PlatformId): PublicCo
       publicValue: null,
     };
   }
+  const activeChoice = choices.find((entry) => entry.platform === platform);
+  const currentId = connection?.account?.id ?? null;
   return {
     platform,
     configured: connection !== null,
+    hasStoredRow: store.has(platform),
     account: connection?.account ?? null,
     tokenExpiresAt: connection?.tokenExpiresAt ?? null,
     fields,
-    choices: pageChoices(connection?.credentials),
+    choices: formatChoices(activeChoice, currentId),
+    choiceNonce: activeChoice?.nonce ?? null,
   };
 }
 
-function pageChoices(credentials: CredentialMap[PlatformId] | undefined): { id: string; name: string }[] {
-  if (!credentials || !("pendingPages" in credentials) || !credentials.pendingPages) return [];
-  return credentials.pendingPages.map((page) => ({ id: page.id, name: page.name }));
+function formatChoices(
+  choice: OAuthChoice | undefined,
+  currentId: string | null,
+): PublicChoice[] {
+  if (!choice) return [];
+  if (choice.platform === "instagram") {
+    return choice.options.map((option) => ({
+      id: option.id,
+      name: `@${option.username.replace(/^@/, "")}`,
+      current: currentId === option.id,
+    }));
+  }
+  return choice.options.map((option) => ({
+    id: option.id,
+    name: option.name,
+    current: currentId === option.id,
+  }));
 }
 
-function credentialField(credentials: CredentialMap[PlatformId], name: string): string | null {
+function credentialField(
+  credentials: CredentialMap[PlatformId],
+  name: string,
+): string | null {
   if (!isRecord(credentials)) return null;
   return readString(credentials, name);
 }

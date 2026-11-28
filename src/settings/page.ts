@@ -12,13 +12,13 @@ export type PageNotice = {
 const HELP: Record<PlatformId, { summary: string; docs: string }> = {
   instagram: {
     summary:
-      "Sign in with the Instagram account you want to measure. It needs to be a professional account. Instagram returns the handle after you sign in.",
-    docs: "https://developers.facebook.com/docs/instagram-platform/instagram-api-with-instagram-login/business-login",
+      "Sign in with Instagram or Facebook and share the professional Instagram account to measure. If you share more than one, choose the account below. Disconnect removes stored tokens here; revoke the app itself in Meta Business Settings → Integrations → Connected apps.",
+    docs: "https://developers.facebook.com/documentation/instagram-platform/instagram-api-with-unified-login/get-started",
   },
   facebook: {
     summary:
-      "Sign in with Facebook. If that account manages more than one Page, choose the Page to measure.",
-    docs: "https://developers.facebook.com/docs/pages-api/getting-started",
+      "Sign in with Facebook Login for Business. If that account manages more than one Page with insights access, choose the Page below. Disconnect removes stored tokens here; revoke the app itself in Facebook Settings → Business Integrations.",
+    docs: "https://developers.facebook.com/documentation/facebook-login/facebook-login-for-business",
   },
   tiktok: {
     summary:
@@ -55,7 +55,7 @@ export function renderSettingsPage(args: {
   <title>Social analytics</title>
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
-  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,560;9..144,650&family=Familjen+Grotesk:wght@420;560;650&family=IBM+Plex+Mono:wght@400&display=swap" rel="stylesheet" />
+  <link href="https://fonts.googleapis.com/css2?family=Fraunces:opsz,wght@9..144,560;9..144,650&family=Familjen+Grotesk:wght@420;560;600&family=IBM+Plex+Mono:wght@400&display=swap" rel="stylesheet" />
   <style>
     :root {
       --paper: #f3ecdf;
@@ -284,14 +284,15 @@ export function renderSettingsPage(args: {
       }
     }
 
-    async function postJson(url, payload) {
+    async function requestJson(method, url, payload) {
       const auth = await clerkBearer();
-      const response = await fetch(url, {
-        method: "POST",
-        redirect: "manual",
-        headers: Object.assign({ "Content-Type": "application/json", Accept: "application/json" }, auth),
-        body: JSON.stringify(payload),
-      });
+      const headers = Object.assign({ Accept: "application/json" }, auth);
+      const init = { method, redirect: "manual", headers };
+      if (payload !== undefined) {
+        headers["Content-Type"] = "application/json";
+        init.body = JSON.stringify(payload);
+      }
+      const response = await fetch(url, init);
       if (response.type === "opaqueredirect") {
         window.location.reload();
         return null;
@@ -312,10 +313,14 @@ export function renderSettingsPage(args: {
         const action = submitter && submitter.dataset.action === "test" ? "test" : "save";
         const platform = form.dataset.platform;
         const result = form.querySelector(".result");
-        result.textContent = action === "test" ? "Saving and testing…" : "Saving…";
+        result.textContent = action === "test" ? "Testing…" : "Saving…";
         result.className = "result";
         try {
-          const posted = await postJson(action === "test" ? "/api/connections/" + platform + "/test" : "/api/connections/" + platform, formPayload(form));
+          const posted = await requestJson(
+            "POST",
+            action === "test" ? "/api/connections/" + platform + "/test" : "/api/connections/" + platform,
+            formPayload(form),
+          );
           if (!posted) return;
           if (posted.data.connection) applyConnection(form, posted.data.connection);
           result.textContent = posted.data.message || (posted.data.ok === false ? "Something went wrong." : "Saved.");
@@ -325,6 +330,7 @@ export function renderSettingsPage(args: {
           result.className = "result error";
         }
       });
+
       const signIn = form.querySelector("[data-action=signin]");
       if (signIn) {
         signIn.addEventListener("click", async () => {
@@ -338,7 +344,7 @@ export function renderSettingsPage(args: {
           result.textContent = "Saving, then opening sign-in…";
           result.className = "result";
           try {
-            const posted = await postJson("/api/connections/" + form.dataset.platform, formPayload(form));
+            const posted = await requestJson("POST", "/api/connections/" + form.dataset.platform, formPayload(form));
             if (!posted) return;
             if (posted.data.connection) applyConnection(form, posted.data.connection);
             if (!posted.response.ok || posted.data.ok === false) {
@@ -353,20 +359,58 @@ export function renderSettingsPage(args: {
           }
         });
       }
-      for (const choice of form.querySelectorAll("[data-page-id]")) {
-        choice.addEventListener("click", async () => {
+
+      const disconnect = form.querySelector("[data-action=disconnect]");
+      if (disconnect) {
+        disconnect.addEventListener("click", async () => {
+          const platform = form.dataset.platform;
+          if (form.querySelector("input[name]")) {
+            const label = form.querySelector("h2")?.textContent || platform;
+            if (!window.confirm("Disconnect " + label + "? This also clears the saved client id and secret.")) {
+              return;
+            }
+          }
           const result = form.querySelector(".result");
-          result.textContent = "Connecting that Page…";
+          result.textContent = "Disconnecting…";
           result.className = "result";
           try {
-            const posted = await postJson("/api/connections/facebook/choose", { pageId: choice.dataset.pageId });
-            if (!posted) return;
-            if (!posted.response.ok || posted.data.ok === false) {
-              result.textContent = posted.data.message || "Something went wrong.";
+            const deleted = await requestJson("DELETE", "/api/connections/" + platform);
+            if (!deleted) return;
+            if (!deleted.response.ok || deleted.data.ok === false) {
+              result.textContent = deleted.data.message || "Could not disconnect.";
               result.className = "result error";
               return;
             }
-            window.location.href = "/?connected=facebook";
+            window.location.href = "/?disconnected=" + encodeURIComponent(platform);
+          } catch (error) {
+            result.textContent = "The settings server did not respond.";
+            result.className = "result error";
+          }
+        });
+      }
+
+      for (const choice of form.querySelectorAll("[data-choice-id]")) {
+        choice.addEventListener("click", async () => {
+          const platform = form.dataset.platform;
+          const result = form.querySelector(".result");
+          result.textContent = platform === "instagram" ? "Connecting that account…" : "Connecting that Page…";
+          result.className = "result";
+          try {
+            const posted = await requestJson("POST", "/api/connections/" + platform + "/choose", {
+              id: choice.dataset.choiceId,
+              nonce: choice.dataset.choiceNonce,
+            });
+            if (!posted) return;
+            if (!posted.response.ok || posted.data.ok === false) {
+              const message = posted.data.message || "Something went wrong.";
+              result.textContent = message;
+              result.className = "result error";
+              if (message.toLowerCase().includes("expired")) {
+                window.location.reload();
+              }
+              return;
+            }
+            window.location.href = "/?connected=" + encodeURIComponent(platform);
           } catch (error) {
             result.textContent = "The settings server did not respond.";
             result.className = "result error";
@@ -597,12 +641,26 @@ function renderCard(connection: PublicConnection, origin: string): string {
   const saveButton = hasFields
     ? `<button class="secondary" type="submit" data-action="save">Save</button>`
     : "";
-  const pageChoices = connection.choices
-    .map(
-      (choice) =>
-        `<button class="secondary" type="button" data-page-id="${escapeHtml(choice.id)}">${escapeHtml(choice.name)}</button>`,
-    )
-    .join("");
+  const testButton =
+    hasFields || connection.configured
+      ? `<button class="primary" type="submit" data-action="test">Test connection</button>`
+      : "";
+  const disconnectButton =
+    connection.hasStoredRow || connection.choices.length > 0
+      ? `<button class="text-button" type="button" data-action="disconnect">Disconnect</button>`
+      : "";
+  const nonce = connection.choiceNonce ?? "";
+  const choiceButtons =
+    nonce && connection.choices.length > 0
+      ? connection.choices
+          .map((choice) => {
+            const label = choice.current
+              ? `${choice.name} (current)`
+              : choice.name;
+            return `<button class="secondary" type="button" data-choice-id="${escapeHtml(choice.id)}" data-choice-nonce="${escapeHtml(nonce)}">${escapeHtml(label)}</button>`;
+          })
+          .join("")
+      : "";
   return `<form class="card" data-platform="${platform}">
     <div class="card-head">
       <h2>${platformLabel(platform)}</h2>
@@ -615,11 +673,12 @@ function renderCard(connection: PublicConnection, origin: string): string {
       ${redirect}
     </details>
     ${fields}
-    ${pageChoices ? `<div class="actions">${pageChoices}</div>` : ""}
+    ${choiceButtons ? `<div class="actions">${choiceButtons}</div>` : ""}
     <div class="actions">
       ${saveButton}
-      <button class="primary" type="submit" data-action="test">Test connection</button>
+      ${testButton}
       ${signIn}
+      ${disconnectButton}
     </div>
     <p class="result" aria-live="polite"></p>
   </form>`;

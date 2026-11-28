@@ -2,6 +2,7 @@ import { afterEach, describe, expect, it } from "vitest";
 import { clerkAccountPortal } from "../src/auth.js";
 import {
   assertAllowedOrigin,
+  assertMetaOrigin,
   isAllowedOrigin,
   requestOrigin,
 } from "../src/settings/origin.js";
@@ -24,6 +25,19 @@ describe("hosted origins", () => {
     expect(() => assertAllowedOrigin("https://evil.example")).toThrow(
       SettingsError,
     );
+  });
+
+  it("rejects Vercel preview hosts for Meta sign-in while allowing production and localhost", () => {
+    process.env.APP_ORIGIN = "https://get-social-analytics.vercel.app";
+    process.env.VERCEL_URL = "preview-123.vercel.app";
+    expect(isAllowedOrigin("https://preview-123.vercel.app")).toBe(true);
+    expect(() => assertMetaOrigin("https://preview-123.vercel.app")).toThrow(
+      SettingsError,
+    );
+    expect(() =>
+      assertMetaOrigin("https://get-social-analytics.vercel.app"),
+    ).not.toThrow();
+    expect(() => assertMetaOrigin("http://127.0.0.1:8787")).not.toThrow();
   });
 
   it("uses the Clerk account portal for a development publishable key", () => {

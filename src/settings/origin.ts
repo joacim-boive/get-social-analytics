@@ -23,7 +23,7 @@ export function requestOrigin(requestUrl: string, headers: Headers): string {
   }
 }
 
-export function isAllowedOrigin(origin: string): boolean {
+export function isLocalhostOrigin(origin: string): boolean {
   let url: URL;
   try {
     url = new URL(origin);
@@ -32,9 +32,22 @@ export function isAllowedOrigin(origin: string): boolean {
   }
   if (url.username || url.password || url.search || url.hash) return false;
   if (url.pathname !== "" && url.pathname !== "/") return false;
-  if (url.hostname === "localhost" || url.hostname === "127.0.0.1") {
-    return url.protocol === "http:" || url.protocol === "https:";
+  return (
+    (url.hostname === "localhost" || url.hostname === "127.0.0.1") &&
+    (url.protocol === "http:" || url.protocol === "https:")
+  );
+}
+
+export function isAllowedOrigin(origin: string): boolean {
+  if (isLocalhostOrigin(origin)) return true;
+  let url: URL;
+  try {
+    url = new URL(origin);
+  } catch {
+    return false;
   }
+  if (url.username || url.password || url.search || url.hash) return false;
+  if (url.pathname !== "" && url.pathname !== "/") return false;
   if (url.protocol !== "https:") return false;
   if (origin === productionOrigin()) return true;
   const vercelUrl = process.env.VERCEL_URL?.trim();
@@ -44,5 +57,14 @@ export function isAllowedOrigin(origin: string): boolean {
 export function assertAllowedOrigin(origin: string): void {
   if (!isAllowedOrigin(origin)) {
     throw new SettingsError("Sign-in is only available on the hosted site.");
+  }
+}
+
+export function assertMetaOrigin(origin: string): void {
+  assertAllowedOrigin(origin);
+  if (!isLocalhostOrigin(origin) && origin !== productionOrigin()) {
+    throw new SettingsError(
+      "Meta sign-in is only available on the production site.",
+    );
   }
 }
