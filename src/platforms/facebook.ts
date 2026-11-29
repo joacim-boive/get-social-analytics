@@ -300,15 +300,40 @@ async function loadFacebook(
     summary = built.summary;
     series = built.series;
   }
-  const content = wantContent
-    ? await loadContent(
+  let content: ContentItem[] | undefined;
+  if (wantContent) {
+    try {
+      content = await loadContent(
         token,
         page.pageId,
         period,
         query.contentLimit,
         unavailable,
-      )
-    : undefined;
+      );
+    } catch (error) {
+      if (
+        !wantSummary ||
+        (error instanceof PlatformApiError && error.code === "token_invalid")
+      ) {
+        throw error;
+      }
+      const code =
+        error instanceof PlatformApiError && error.code === "permission_denied"
+          ? "permission_denied"
+          : "api_error";
+      const message =
+        error instanceof Error
+          ? sanitizeMetaMessage(error.message)
+          : "Facebook post listing failed.";
+      unavailable.push({
+        key: "content",
+        code,
+        reason: "Facebook posts could not be loaded for this range.",
+        detail: message,
+      });
+      content = [];
+    }
+  }
   return okReport({
     platform: "facebook",
     account: page.account,
@@ -438,6 +463,11 @@ async function loadSummary(
   return { summary, series: seriesFromPoints(seriesGroups) };
 }
 
+const POST_FIELDS_WITH_COMMENTS =
+  "id,message,created_time,permalink_url,status_type,shares,reactions.summary(true).limit(0),comments.summary(true).limit(0),attachments{media_type,type,target{id}}";
+const POST_FIELDS_WITHOUT_COMMENTS =
+  "id,message,created_time,permalink_url,status_type,shares,reactions.summary(true).limit(0),attachments{media_type,type,target{id}}";
+
 async function loadContent(
   token: string,
   pageId: string,
@@ -445,7 +475,7 @@ async function loadContent(
   contentLimit: number,
   unavailable: UnavailableMetric[],
 ): Promise<ContentItem[]> {
-  const posts = await listPosts(token, pageId, period);
+  const posts = await listPosts(token, pageId, period, unavailable);
   const ranked = rankContent(
     posts.map((post) => toContentItem(post, null)),
   ).slice(0, contentLimit);
@@ -524,16 +554,69 @@ async function listPosts(
   token: string,
   pageId: string,
   period: AnalyticsQuery["period"],
+  unavailable: UnavailableMetric[],
 ): Promise<Record<string, unknown>[]> {
-  const fields =
-    "id,message,created_time,permalink_url,status_type,shares,reactions.summary(true).limit(0),comments.summary(true).limit(0),attachments{media_type,type,target{id}}";
   try {
-    return await pagePosts(token, pageId, "published_posts", fields, period);
+    return await pagePosts(
+      token,
+      pageId,
+      "published_posts",
+      POST_FIELDS_WITH_COMMENTS,
+      period,
+    );
   } catch (error) {
     if (error instanceof PlatformApiError && error.code === "token_invalid") {
       throw error;
     }
-    return pagePosts(token, pageId, "posts", fields, period);
+    if (
+      error instanceof PlatformApiError &&
+      error.code === "permission_denied"
+    ) {
+      const posts = await pagePosts(
+        token,
+        pageId,
+        "published_posts",
+        POST_FIELDS_WITHOUT_COMMENTS,
+        period,
+      );
+      unavailable.push({
+        key: "post_comments",
+        code: "permission_denied",
+        reason:
+          "Facebook post comment counts require the pages_read_user_content permission, which is not granted on this connection.",
+      });
+      return posts;
+    }
+    try {
+      return await pagePosts(
+        token,
+        pageId,
+        "posts",
+        POST_FIELDS_WITH_COMMENTS,
+        period,
+      );
+    } catch (fallbackError) {
+      if (
+        fallbackError instanceof PlatformApiError &&
+        fallbackError.code === "permission_denied"
+      ) {
+        const posts = await pagePosts(
+          token,
+          pageId,
+          "posts",
+          POST_FIELDS_WITHOUT_COMMENTS,
+          period,
+        );
+        unavailable.push({
+          key: "post_comments",
+          code: "permission_denied",
+          reason:
+            "Facebook post comment counts require the pages_read_user_content permission, which is not granted on this connection.",
+        });
+        return posts;
+      }
+      throw fallbackError;
+    }
   }
 }
 
@@ -591,18 +674,25 @@ function toContentItem(
   pushCount(metrics, "reactions", "Reactions", reactions, "reactions.summary");
   pushCount(metrics, "comments", "Comments", comments, "comments.summary");
   pushCount(metrics, "shares", "Shares", shares, "shares.count");
-  const parts = [reactions, comments, shares].filter(
-    (value): value is number => value !== null,
-  );
-  if (parts.length > 0) {
+  const engagementParts: Array<{ name: string; value: number }> = [];
+  if (reactions !== null) {
+    engagementParts.push({ name: "reactions", value: reactions });
+  }
+  if (comments !== null) {
+    engagementParts.push({ name: "comments", value: comments });
+  }
+  if (shares !== null) {
+    engagementParts.push({ name: "shares", value: shares });
+  }
+  if (engagementParts.length > 0) {
     metrics.push(
       metric({
         key: "engagements",
         label: "Engagements",
-        value: parts.reduce((total, value) => total + value, 0),
+        value: engagementParts.reduce((total, part) => total + part.value, 0),
         unit: "interactions",
         aggregation: "content_lifetime_sum",
-        source: "reactions+comments+shares",
+        source: engagementParts.map((part) => part.name).join("+"),
       }),
     );
   }

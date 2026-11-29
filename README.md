@@ -138,12 +138,12 @@ Instagram and Facebook use one dedicated Meta Business app (separate from any ot
 
 Set these environment variables:
 
-| Variable                   | Purpose                                                                                                                                                                   |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `META_APP_ID`              | Dedicated Meta Business app ID.                                                                                                                                           |
-| `META_APP_SECRET`          | Dedicated Meta Business app secret (enable **Require App Secret** in Meta App Settings → Advanced).                                                                       |
+| Variable                   | Purpose                                                                                                                                                                         |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `META_APP_ID`              | Dedicated Meta Business app ID.                                                                                                                                                 |
+| `META_APP_SECRET`          | Dedicated Meta Business app secret (enable **Require App Secret** in Meta App Settings → Advanced).                                                                             |
 | `META_INSTAGRAM_CONFIG_ID` | Facebook Login for Business configuration (**Instagram Login Compatible**, System-user access token, non-expiring, permissions `instagram_basic`, `instagram_manage_insights`). |
-| `META_FACEBOOK_CONFIG_ID`  | Facebook Login for Business configuration (Facebook Pages, User access token, permissions `pages_show_list`, `pages_read_engagement`, `read_insights`).                   |
+| `META_FACEBOOK_CONFIG_ID`  | Facebook Login for Business configuration (Facebook Pages, User access token, permissions `pages_show_list`, `pages_read_engagement`, `read_insights`).                         |
 
 Configure both Valid OAuth Redirect URIs on the Meta app:
 

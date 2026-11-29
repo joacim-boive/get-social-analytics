@@ -23,12 +23,12 @@
 
 Replace the split `META_APP_ID` / `META_FACEBOOK_APP_ID` variables with one dedicated Meta app set:
 
-| Variable | Purpose |
-| --- | --- |
-| `META_APP_ID` | Dedicated Meta Business app ID. |
-| `META_APP_SECRET` | Dedicated Meta Business app secret (trimmed; empty string counts as unset). |
+| Variable                   | Purpose                                                                                                                                                                                    |
+| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------ |
+| `META_APP_ID`              | Dedicated Meta Business app ID.                                                                                                                                                            |
+| `META_APP_SECRET`          | Dedicated Meta Business app secret (trimmed; empty string counts as unset).                                                                                                                |
 | `META_INSTAGRAM_CONFIG_ID` | Facebook Login for Business configuration ID (**Instagram Login Compatible**, System-user access token, set to non-expiring, permissions `instagram_basic` + `instagram_manage_insights`). |
-| `META_FACEBOOK_CONFIG_ID` | Facebook Login for Business configuration ID (Facebook Pages, User access token, permissions `pages_show_list` + `pages_read_engagement` + `read_insights`). |
+| `META_FACEBOOK_CONFIG_ID`  | Facebook Login for Business configuration ID (Facebook Pages, User access token, permissions `pages_show_list` + `pages_read_engagement` + `read_insights`).                               |
 
 - **Removed variables:** `META_FACEBOOK_APP_ID`, `META_FACEBOOK_APP_SECRET`.
 - **Same-deploy cutover note:** `META_APP_ID` and `META_APP_SECRET` previously held the legacy Instagram app credentials. Updating their values to the new dedicated Meta Business app happens together with this deploy.
@@ -42,6 +42,7 @@ Replace the split `META_APP_ID` / `META_FACEBOOK_APP_ID` variables with one dedi
 Centralize Meta configuration, HTTP transport, token exchange, token inspection, and `signed_request` verification in `src/platforms/meta.ts`.
 
 ### 3.1 Graph transport & `appsecret_proof`
+
 - Constant: `META_GRAPH_VERSION = "v27.0"` and `META_GRAPH_ORIGIN = "https://graph.facebook.com/v27.0"`.
 - Remove `INSTAGRAM_GRAPH` from `src/platforms/insights.ts`.
 - `graphGet(host, path, token, params)` sends:
@@ -50,6 +51,7 @@ Centralize Meta configuration, HTTP transport, token exchange, token inspection,
 - All Meta requests continue to flow through `requestJson` so network errors never leak URLs or headers.
 
 ### 3.2 Token exchange & `/debug_token`
+
 - **OAuth code & long-lived user token exchange:** Target `POST https://graph.facebook.com/v27.0/oauth/access_token` with `application/x-www-form-urlencoded` body (subject to Live Check #1; fall back to `GET` if Meta rejects `POST`).
 - **`/debug_token`:** Call `GET https://graph.facebook.com/v27.0/debug_token?input_token=<token>` with header `Authorization: Bearer ${appId}|${appSecret}` (note: Meta requires `input_token` in the query string, while app credentials stay in the header).
   - Verify `data.is_valid === true`.
@@ -61,7 +63,9 @@ Centralize Meta configuration, HTTP transport, token exchange, token inspection,
   - **Instagram:** Inspect the System-user access token for granted scopes and `tokenExpiresAt`. Fetch `systemUserId` and `clientBusinessId` via `GET /v27.0/me?fields=id,client_business_id`.
 
 ### 3.3 `mapMetaError` updates (`src/platforms/errors.ts`)
+
 Read both `error.code` and `error.error_subcode` from Meta error bodies:
+
 1. `code === 190 || status === 401` → `token_invalid` ("Open the settings page and sign in again.").
 2. `code === 100` where `message` mentions `appsecret_proof` (case-insensitive) → `token_invalid` (action points to checking `META_APP_SECRET` and signing in again). Must run **before** the generic `code === 100` mapping so `fetchInsightMetrics` never swallows a proof mismatch as `invalid_metric`.
 3. `(code === 100 && subcode === 33) || code === 10 || code === 200 || status === 403` → `permission_denied` ("Check that the account is still shared and professional, then sign in again."). Mapping `100/33` and `10` to `permission_denied` (not `token_invalid`) bubbles up at account/profile level while letting per-post `mediaInsightSafe` and `postInsights` degrade gracefully if a single post was deleted.
@@ -74,6 +78,7 @@ Read both `error.code` and `error.error_subcode` from Meta error bodies:
 ## 4. Credentials, Storage Schema, & Store Contracts
 
 ### 4.1 Clean Meta credential types (`src/credentials.ts`)
+
 Drop legacy `appId`, `appSecret`, and `pendingPages` from Meta credentials:
 
 ```ts
@@ -95,6 +100,7 @@ export type FacebookCredentials = {
 - **No pasted Meta tokens:** Remove pasted-token saving from `saveInstagram` and `saveFacebook` in `src/settings/save.ts`. `POST /api/connections/instagram` and `POST /api/connections/facebook` return `400` ("Use Sign in to connect…").
 
 ### 4.2 Pending choices (`oauth_choices`)
+
 Replace `pendingPages` in `connections` with a short-lived `oauth_choices` table (10-minute TTL):
 
 ```ts
@@ -132,7 +138,9 @@ export type OAuthChoice = InstagramChoice | FacebookChoice;
   - `toPublic(store, platform, choices)` and `listPublic(store, choices)` stay synchronous by accepting the pre-loaded `OAuthChoice[]` once per request, exposing only `{ choices: { id: string; name: string; current: boolean }[], choiceNonce: string | null, hasStoredRow: boolean }` (never tokens; for Instagram choices, `name` is `@${username}`).
 
 ### 4.3 `CredentialStore` additions & concurrency safety
+
 Extend `CredentialStore` (`src/store.ts`, `src/store-turso.ts`):
+
 - `has(platform: PlatformId): boolean` — raw row-existence check (no credential parse), used by `PublicConnection.hasStoredRow` so Disconnect stays reachable for unreadable legacy rows (not exposed in MCP `describePlatforms`).
 - `delete(platform: PlatformId): void` — blind delete (no credential parse). In Turso, deletes from the in-memory mirror and queues `DELETE FROM connections WHERE user_id = ? AND platform = ?` on the write chain.
 - `updateAccount(platform: PlatformId, account: AccountProfile): void` — narrow account-metadata update used by `rememberAccount` and replacing `facebook.ts`'s full-row saves in `testFacebook`/`loadFacebook`:
@@ -150,6 +158,7 @@ Extend `CredentialStore` (`src/store.ts`, `src/store-turso.ts`):
 - **Hosted `takeOAuth` tightening:** Add `AND user_id = ?` to `DELETE FROM oauth_pending WHERE state = ? AND user_id = ?` in `src/store-turso.ts`.
 
 ### 4.4 Hosted Turso schema migration & Meta key columns
+
 - Derive `{ metaUserId, metaBusinessId }` in one place via a pure helper `metaKeys(platform, credentials)` inside the hosted `save` wrapper (`src/store-turso.ts`):
   - Facebook → `{ metaUserId: credentials.metaUserId, metaBusinessId: null }`
   - Instagram → `{ metaUserId: null, metaBusinessId: credentials.clientBusinessId }`
@@ -167,12 +176,14 @@ Extend `CredentialStore` (`src/store.ts`, `src/store-turso.ts`):
 ## 5. OAuth Flows, Account/Page Pickers, & Settings UI
 
 ### 5.1 Authorize URLs & origin guard
+
 - Both Meta providers authorize at `https://www.facebook.com/v27.0/dialog/oauth` with `client_id=META_APP_ID`, `redirect_uri=${origin}/oauth/${provider}/callback`, `response_type=code`, `state`, no `scope`, and no PKCE:
   - Instagram: `config_id=META_INSTAGRAM_CONFIG_ID` and `prompt=login`.
   - Facebook: `config_id=META_FACEBOOK_CONFIG_ID`.
 - **Preview-host guard:** In `oauthRedirect(origin, provider)`, keep `localhost`/`127.0.0.1` allowed for tests, but for Meta providers (`instagram`, `facebook`) reject non-localhost origins where `origin !== productionOrigin()` (prevents dead-end redirects from Vercel preview URLs before creating an `oauth_pending` row).
 
 ### 5.2 Instagram callback (`/oauth/instagram/callback`)
+
 1. Exchange `code` for a Business Integration System User access token.
 2. Inspect via `/debug_token`: require `is_valid === true` and `["instagram_basic", "instagram_manage_insights"]` ⊆ `scopes`; read `tokenExpiresAt` (`null` when `0`).
 3. Fetch `GET /v27.0/me?fields=id,client_business_id` → `systemUserId`, `clientBusinessId`.
@@ -182,6 +193,7 @@ Extend `CredentialStore` (`src/store.ts`, `src/store-turso.ts`):
 7. **>1 accounts:** save `InstagramChoice` in `oauth_choices`, redirect `/?choose=instagram`.
 
 ### 5.3 Facebook callback (`/oauth/facebook/callback`)
+
 1. Exchange `code` → short-lived User token → exchange via `grant_type=fb_exchange_token` for long-lived User token.
 2. Inspect the long-lived User token via `/debug_token`: require `is_valid === true` and `["pages_show_list", "pages_read_engagement", "read_insights"]` ⊆ `scopes`; read `metaUserId` and `granular_scopes`.
 3. Paginate `GET /v27.0/me/accounts?fields=id,name,access_token,tasks` (stop on empty `data` or page cap of 10).
@@ -194,6 +206,7 @@ Extend `CredentialStore` (`src/store.ts`, `src/store-turso.ts`):
 7. **>1 eligible Pages:** always save eligible Pages in `FacebookChoice` (`oauth_choices`) and redirect `/?choose=facebook` (no silent `pageId` auto-match, so users can always switch Pages).
 
 ### 5.4 Unified choose endpoint (`POST /api/connections/:platform/choose`)
+
 - Reject non-Meta platforms (`404`).
 - Covered by a `POST /api/connections/*` middleware requiring `Content-Type: application/json` (blocks cross-origin simple form POSTs against local servers).
 - Parse `{ id, nonce }` inside `try/catch` (`400` on malformed JSON or missing fields).
@@ -202,6 +215,7 @@ Extend `CredentialStore` (`src/store.ts`, `src/store-turso.ts`):
 - On success: `store.save(...)` (explicit `account` and `tokenExpiresAt`) → `await store.drain()` → `await store.clearChoice(platform)` → return `200 { ok: true, message, connection }`.
 
 ### 5.5 Analytics, Disconnect, & Settings UI
+
 - **Instagram client (`src/platforms/instagram.ts`):** Query `/${credentials.accountId}`, `/${credentials.accountId}/insights`, and `/${credentials.accountId}/media` directly. Remove `instagramAuthorizeUrl`, `exchangeInstagramCode`, `instagramAppConfig`, `refreshInstagramCredentials`, and update `"Graph v26"` notes to `"Graph v27"`.
 - **Test route (`POST /api/connections/:platform/test`):** Call `saveConnection` only when `PLATFORM_FIELDS[platform].length > 0`.
 - **Disconnect route (`DELETE /api/connections/:platform`):**
@@ -221,6 +235,7 @@ Extend `CredentialStore` (`src/store.ts`, `src/store-turso.ts`):
 Mounted **only** in `src/server.ts` **before** the Clerk session guard (not mounted in local `src/http.ts`).
 
 ### 6.1 `verifyMetaSignedRequest(input, appSecret)` (`src/platforms/meta.ts`)
+
 1. Guard empty/unset `appSecret` at route level → `503` (never run HMAC with an empty key).
 2. Read `signed_request` via `try { (await c.req.parseBody()).signed_request } catch { undefined }` (supports `application/x-www-form-urlencoded` and `multipart/form-data`, safely catches malformed multipart).
 3. Reject (`400`) unless `input` is a string ≤ 4096 bytes with exactly two `.`-separated non-empty segments matching `/^[A-Za-z0-9_-]+={0,2}$/`.
@@ -229,12 +244,13 @@ Mounted **only** in `src/server.ts` **before** the Clerk session guard (not moun
 6. Map all rejection reasons (`malformed`, `bad_signature`, `bad_payload`) to the same generic `400` response.
 
 ### 6.2 Endpoints
+
 - **`POST /webhooks/meta/deauthorize`** & **`POST /webhooks/meta/data-deletion`** (all non-POST methods on these two paths return `405` so they never fall through to Clerk):
   - Open compliance store (`openComplianceStore()`, closed in `finally`).
   - Run a single atomic `client.batch([...], "write")` (rolling back all statements on error → `503`):
     1. `DELETE FROM connections WHERE platform IN ('instagram', 'facebook') AND meta_user_id = ? AND (? IS NULL OR updated_at <= ?)` where cutoff is `new Date((issuedAt + 300) * 1000).toISOString()` when `issuedAt` is present, else `null`.
     2. `DELETE FROM oauth_choices WHERE platform IN ('instagram', 'facebook') AND meta_user_id = ?` (unconditional).
-    3. *(Data deletion only)* `INSERT INTO meta_deletion_requests (code, completed_at) VALUES (?, ?) ON CONFLICT(code) DO NOTHING` where `code = createHmac("sha256", appSecret).update("deletion:" + encodedPayload).digest().subarray(0, 16).toString("hex")` (deterministic, idempotent on retries, zero PII).
+    3. _(Data deletion only)_ `INSERT INTO meta_deletion_requests (code, completed_at) VALUES (?, ?) ON CONFLICT(code) DO NOTHING` where `code = createHmac("sha256", appSecret).update("deletion:" + encodedPayload).digest().subarray(0, 16).toString("hex")` (deterministic, idempotent on retries, zero PII).
   - Log outcome and `rowsAffected` only — never `signed_request` or `user_id`.
   - Deauthorize returns `200 { ok: true }`.
   - Data deletion returns `200`:
@@ -248,13 +264,14 @@ Mounted **only** in `src/server.ts` **before** the Clerk session guard (not moun
   - Validate `code` against `/^[0-9a-f]{32}$/` before querying Turso (`404` otherwise).
   - Send `Cache-Control: no-store`, `X-Robots-Tag: noindex, nofollow`, and `Referrer-Policy: no-referrer` on both `200` and `404`.
   - Render minimal HTML with zero PII and status wording accurate whether 0 or N rows matched:
-    *"Any Facebook Page connection and token stored for this Facebook login was deleted on \<date\>. Instagram accounts connected through a business portfolio are removed with Disconnect, or from Business Settings → Integrations → Connected apps."*
+    _"Any Facebook Page connection and token stored for this Facebook login was deleted on \<date\>. Instagram accounts connected through a business portfolio are removed with Disconnect, or from Business Settings → Integrations → Connected apps."_
 
 ---
 
 ## 7. Cutover & Live Verification Gate
 
 ### 7.1 Live checks against the new dedicated Meta Business app (required before finalising production deploy / App Review)
+
 1. **OAuth code exchange:** Confirm whether `POST /v27.0/oauth/access_token` with `application/x-www-form-urlencoded` works (and whether Unified Login requires omitting or including `redirect_uri`).
 2. **Bearer + `appsecret_proof`:** Confirm `Authorization: Bearer <token>` + `?appsecret_proof=<hmac>` succeeds on `graph.facebook.com/v27.0` with **Require App Secret** toggled ON.
 3. **Unified Login lifecycle & compliance:**
@@ -266,8 +283,10 @@ Mounted **only** in `src/server.ts` **before** the Clerk session guard (not moun
      - If nothing fires, keep Instagram deletion documented as Disconnect-only permanently.
 
 ### 7.2 Mandatory production cutover sequence
+
 1. Deploy the schema migration and rewritten OAuth/compliance code with the new `META_APP_ID`, `META_APP_SECRET`, `META_INSTAGRAM_CONFIG_ID`, and `META_FACEBOOK_CONFIG_ID`.
 2. Run a count check and purge legacy Meta rows minted under the `social-inbox` app:
+
    ```sql
    SELECT count(*) FROM connections
    WHERE platform IN ('instagram', 'facebook')
@@ -279,6 +298,7 @@ Mounted **only** in `src/server.ts` **before** the Clerk session guard (not moun
      AND meta_user_id IS NULL
      AND meta_business_id IS NULL;
    ```
+
 3. Register the Deauthorize and Data Deletion callback URLs in the Meta App Dashboard.
 
 ---

@@ -1,6 +1,10 @@
 import { createHmac } from "node:crypto";
+import { mkdtempSync, rmSync } from "node:fs";
+import { tmpdir } from "node:os";
+import path from "node:path";
 import { afterEach, describe, expect, it, vi } from "vitest";
 import { PlatformApiError } from "../src/platforms/errors.js";
+import { facebookClient } from "../src/platforms/facebook.js";
 import { graphGet, META_GRAPH } from "../src/platforms/insights.js";
 import {
   appSecretProof,
@@ -15,6 +19,8 @@ import {
   metaInstagramConfig,
   verifyMetaSignedRequest,
 } from "../src/platforms/meta.js";
+import { resolvePeriod } from "../src/report/period.js";
+import { openStore } from "../src/store.js";
 
 afterEach(() => {
   vi.unstubAllGlobals();
@@ -107,7 +113,8 @@ describe("Meta core helpers", () => {
       metaAuthorizeUrl({
         appId: "app-1",
         configId: "cfg-1",
-        redirectUri: "https://get-social-analytics.vercel.app/oauth/instagram/callback",
+        redirectUri:
+          "https://get-social-analytics.vercel.app/oauth/instagram/callback",
         state: "state-1",
         prompt: "login",
       }),
@@ -127,9 +134,16 @@ describe("Meta core helpers", () => {
       "fetch",
       vi.fn(async (input: string | URL, init?: RequestInit) => {
         const url = String(input);
-        calls.push({ url, method: init?.method, body: String(init?.body ?? "") });
+        calls.push({
+          url,
+          method: init?.method,
+          body: String(init?.body ?? ""),
+        });
         if (String(init?.body ?? "").includes("fb_exchange_token")) {
-          return jsonResponse({ access_token: "long-user-token", expires_in: 5184000 });
+          return jsonResponse({
+            access_token: "long-user-token",
+            expires_in: 5184000,
+          });
         }
         return jsonResponse({ access_token: "short-token", expires_in: 3600 });
       }),
@@ -139,7 +153,8 @@ describe("Meta core helpers", () => {
       appId: "app-1",
       appSecret: "secret-1",
       code: "code-1",
-      redirectUri: "https://get-social-analytics.vercel.app/oauth/facebook/callback",
+      redirectUri:
+        "https://get-social-analytics.vercel.app/oauth/facebook/callback",
     });
     expect(shortToken.accessToken).toBe("short-token");
 
@@ -151,7 +166,9 @@ describe("Meta core helpers", () => {
     expect(longToken.accessToken).toBe("long-user-token");
 
     for (const call of calls) {
-      expect(call.url).toBe("https://graph.facebook.com/v27.0/oauth/access_token");
+      expect(call.url).toBe(
+        "https://graph.facebook.com/v27.0/oauth/access_token",
+      );
       expect(call.method).toBe("POST");
       expect(call.url).not.toContain("secret-1");
       expect(call.body).toContain("client_secret=secret-1");
@@ -235,7 +252,11 @@ describe("verifyMetaSignedRequest", () => {
 
   it("accepts a valid unpadded or padded HMAC-SHA256 signed_request", () => {
     const valid = signPayload(
-      { algorithm: "HMAC-SHA256", user_id: "1234567890", issued_at: 1700000000 },
+      {
+        algorithm: "HMAC-SHA256",
+        user_id: "1234567890",
+        issued_at: 1700000000,
+      },
       secret,
     );
     const result = verifyMetaSignedRequest(valid, secret);
@@ -268,15 +289,14 @@ describe("verifyMetaSignedRequest", () => {
       JSON.stringify({ algorithm: "HMAC-SHA256", user_id: "999" }),
       "utf8",
     ).toString("base64url");
-    expect(verifyMetaSignedRequest(`${sig}.${tamperedPayload}`, secret)).toEqual({
+    expect(
+      verifyMetaSignedRequest(`${sig}.${tamperedPayload}`, secret),
+    ).toEqual({
       ok: false,
       reason: "bad_signature",
     });
 
-    const wrongAlg = signPayload(
-      { algorithm: "NONE", user_id: "123" },
-      secret,
-    );
+    const wrongAlg = signPayload({ algorithm: "NONE", user_id: "123" }, secret);
     expect(verifyMetaSignedRequest(wrongAlg, secret)).toEqual({
       ok: false,
       reason: "bad_payload",
@@ -316,5 +336,240 @@ describe("verifyMetaSignedRequest", () => {
     expect(codeA).toMatch(/^[0-9a-f]{32}$/);
     expect(codeA).toBe(codeB);
     expect(codeA).not.toBe(codeC);
+  });
+});
+
+describe("Facebook post permission fallbacks", () => {
+  const dirs: string[] = [];
+
+  afterEach(() => {
+    while (dirs.length > 0) {
+      const dir = dirs.pop();
+      if (dir) rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  function makeFacebookStore() {
+    const dir = mkdtempSync(path.join(tmpdir(), "social-fb-"));
+    dirs.push(dir);
+    const store = openStore(path.join(dir, "analytics.sqlite"));
+    store.save(
+      "facebook",
+      {
+        pageAccessToken: "page-token-123",
+        pageId: "page-1",
+        metaUserId: "user-1",
+      },
+      {
+        account: { id: "page-1", name: "Test Page", handle: "testpage" },
+        tokenExpiresAt: null,
+      },
+    );
+    return store;
+  }
+
+  it("retries published_posts without comments when pages_read_user_content is missing", async () => {
+    process.env.META_APP_SECRET = "app-secret";
+    const store = makeFacebookStore();
+    const calls: string[] = [];
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = new URL(
+          typeof input === "string" ? input : input.toString(),
+        );
+        calls.push(`${url.pathname}?${url.searchParams.toString()}`);
+
+        if (url.pathname.endsWith("/page-1")) {
+          return jsonResponse({
+            id: "page-1",
+            name: "Test Page",
+            username: "testpage",
+            followers_count: 1500,
+          });
+        }
+        if (url.pathname.endsWith("/page-1/insights")) {
+          const metric = url.searchParams.get("metric");
+          if (metric === "page_total_media_view_unique") {
+            return jsonResponse({
+              data: [
+                {
+                  name: "page_total_media_view_unique",
+                  total_value: { value: 900 },
+                },
+              ],
+            });
+          }
+          return jsonResponse({
+            data: [
+              {
+                name: metric,
+                values: [{ value: 120, end_time: "2026-11-15T08:00:00+0000" }],
+              },
+            ],
+          });
+        }
+        if (url.pathname.endsWith("/page-1/published_posts")) {
+          const fields = url.searchParams.get("fields") ?? "";
+          if (fields.includes("comments.summary")) {
+            return jsonResponse(
+              {
+                error: {
+                  code: 10,
+                  message:
+                    "(#10) This endpoint requires the 'pages_read_user_content' permission or the 'Page Public Content Access' feature.",
+                },
+              },
+              403,
+            );
+          }
+          return jsonResponse({
+            data: [
+              {
+                id: "page-1_post-1",
+                message: "Ride day!",
+                created_time: "2026-11-15T12:00:00+0000",
+                permalink_url: "https://www.facebook.com/page-1/posts/1",
+                status_type: "added_video",
+                shares: { count: 7 },
+                reactions: { summary: { total_count: 42 } },
+              },
+            ],
+          });
+        }
+        if (url.pathname.endsWith("/page-1_post-1/insights")) {
+          return jsonResponse({
+            data: [
+              { name: "post_media_view", values: [{ value: 3200 }] },
+              {
+                name: "post_total_media_view_unique",
+                values: [{ value: 2400 }],
+              },
+            ],
+          });
+        }
+        return jsonResponse(
+          { error: { code: 100, message: "unexpected" } },
+          400,
+        );
+      }),
+    );
+
+    const period = resolvePeriod(
+      { start: "2026-11-01", end: "2026-11-29" },
+      new Date("2026-11-29T12:00:00Z"),
+    );
+    const report = await facebookClient.analytics(store, {
+      period,
+      include: "both",
+      contentLimit: 10,
+    });
+
+    expect(report.status).toBe("ok");
+    expect(report.summary?.find((m) => m.key === "followers")?.value).toBe(
+      1500,
+    );
+    expect(report.summary?.find((m) => m.key === "reach")?.value).toBe(900);
+    expect(report.content).toHaveLength(1);
+    const post = report.content?.[0];
+    expect(post?.metrics.find((m) => m.key === "views")?.value).toBe(3200);
+    expect(post?.metrics.find((m) => m.key === "reach")?.value).toBe(2400);
+    expect(post?.metrics.find((m) => m.key === "reactions")?.value).toBe(42);
+    expect(post?.metrics.find((m) => m.key === "shares")?.value).toBe(7);
+    expect(post?.metrics.find((m) => m.key === "comments")).toBeUndefined();
+    expect(post?.metrics.find((m) => m.key === "engagements")).toMatchObject({
+      value: 49,
+      source: "reactions+shares",
+    });
+    expect(report.unavailable).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          key: "post_comments",
+          code: "permission_denied",
+        }),
+      ]),
+    );
+    expect(calls.some((entry) => entry.includes("/page-1/posts?"))).toBe(false);
+  });
+
+  it("preserves Page summary when post listing fails with permission_denied", async () => {
+    process.env.META_APP_SECRET = "app-secret";
+    const store = makeFacebookStore();
+
+    vi.stubGlobal(
+      "fetch",
+      vi.fn(async (input: string | URL) => {
+        const url = new URL(
+          typeof input === "string" ? input : input.toString(),
+        );
+        if (url.pathname.endsWith("/page-1")) {
+          return jsonResponse({
+            id: "page-1",
+            name: "Test Page",
+            username: "testpage",
+            followers_count: 1500,
+          });
+        }
+        if (url.pathname.endsWith("/page-1/insights")) {
+          const metric = url.searchParams.get("metric");
+          return jsonResponse({
+            data: [
+              {
+                name: metric,
+                total_value: { value: 500 },
+              },
+            ],
+          });
+        }
+        if (url.pathname.endsWith("/page-1/published_posts")) {
+          return jsonResponse(
+            {
+              error: {
+                code: 10,
+                message: "(#10) Permission denied.",
+              },
+            },
+            403,
+          );
+        }
+        return jsonResponse(
+          { error: { code: 100, message: "unexpected" } },
+          400,
+        );
+      }),
+    );
+
+    const period = resolvePeriod(
+      { start: "2026-11-01", end: "2026-11-29" },
+      new Date("2026-11-29T12:00:00Z"),
+    );
+    const report = await facebookClient.analytics(store, {
+      period,
+      include: "both",
+      contentLimit: 10,
+    });
+
+    expect(report.status).toBe("ok");
+    expect(report.summary?.find((m) => m.key === "followers")?.value).toBe(
+      1500,
+    );
+    expect(report.content).toEqual([]);
+    expect(report.unavailable).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          key: "content",
+          code: "permission_denied",
+        }),
+      ]),
+    );
+
+    await expect(
+      facebookClient.content(store, {
+        period,
+        include: "content",
+        contentLimit: 10,
+      }),
+    ).rejects.toThrow(PlatformApiError);
   });
 });
