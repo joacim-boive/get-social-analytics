@@ -138,12 +138,12 @@ Instagram and Facebook use one dedicated Meta Business app (separate from any ot
 
 Set these environment variables:
 
-| Variable                   | Purpose                                                                                                                                                                         |
-| -------------------------- | ------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `META_APP_ID`              | Dedicated Meta Business app ID.                                                                                                                                                 |
-| `META_APP_SECRET`          | Dedicated Meta Business app secret (enable **Require App Secret** in Meta App Settings → Advanced).                                                                             |
-| `META_INSTAGRAM_CONFIG_ID` | Facebook Login for Business configuration (**Instagram Login Compatible**, System-user access token, non-expiring, permissions `instagram_basic`, `instagram_manage_insights`). |
-| `META_FACEBOOK_CONFIG_ID`  | Facebook Login for Business configuration (Facebook Pages, User access token, permissions `pages_show_list`, `pages_read_engagement`, `read_insights`).                         |
+| Variable                   | Purpose                                                                                                                                                                            |
+| -------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `META_APP_ID`              | Dedicated Meta Business app ID.                                                                                                                                                    |
+| `META_APP_SECRET`          | Dedicated Meta Business app secret (enable **Require App Secret** in Meta App Settings → Advanced).                                                                                |
+| `META_INSTAGRAM_CONFIG_ID` | Facebook Login for Business configuration (**Instagram Login Compatible**, System-user access token, non-expiring, permissions `instagram_basic`, `instagram_manage_insights`).    |
+| `META_FACEBOOK_CONFIG_ID`  | Facebook Login for Business configuration (Facebook Pages, User access token, permissions `pages_show_list`, `pages_read_engagement`, `pages_read_user_content`, `read_insights`). |
 
 Configure both Valid OAuth Redirect URIs on the Meta app:
 
@@ -182,7 +182,7 @@ Before switching an existing deployment to the dedicated Meta app and registerin
    - Verify `Authorization: Bearer <token>` + `appsecret_proof` succeeds with **Require App Secret** enabled.
    - Verify Instagram Unified Login returns a non-expiring Business Integration System User token, `/debug_token` returns expected `scopes` and `user_id`, and `/me/assigned_instagram_accounts` returns the shared professional account(s).
    - Register the Deauthorize and Data Deletion callback URLs and test both from Meta App Dashboard / Facebook Business Integrations.
-4. For multi-user App Review & Live Mode: publish a Privacy Policy URL in Meta App Settings, complete Business Verification, request Advanced Access for `instagram_basic`, `instagram_manage_insights`, `pages_show_list`, `pages_read_engagement`, and `read_insights`, and unset `ALLOWED_CLERK_EMAIL` when opening sign-in beyond a single Clerk user.
+4. For multi-user App Review & Live Mode: publish a Privacy Policy URL in Meta App Settings, complete Business Verification, request Advanced Access for `instagram_basic`, `instagram_manage_insights`, `pages_show_list`, `pages_read_engagement`, `pages_read_user_content`, and `read_insights`, and unset `ALLOWED_CLERK_EMAIL` when opening sign-in beyond a single Clerk user.
 
 ### TikTok and YouTube
 
